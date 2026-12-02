@@ -416,7 +416,8 @@ class MjlogParser:
 
                 # 更新分数
                 for i in range(4):
-                    current_scores[i] += deltas[i]
+                    # 天凤 sc 的 delta 单位是 100 点；current_scores 是实际点数，必须 ×100
+                    current_scores[i] += deltas[i] * 100
 
                 # 检查本局终了（owari 字段存在则整场结束）
                 owari = attrs.get("owari", "")
@@ -446,7 +447,8 @@ class MjlogParser:
                 sc_str = attrs.get("sc", "")
                 deltas = _parse_score_changes(sc_str) if sc_str else [0, 0, 0, 0]
                 for i in range(4):
-                    current_scores[i] += deltas[i]
+                    # 天凤 sc 的 delta 单位是 100 点；current_scores 是实际点数，必须 ×100
+                    current_scores[i] += deltas[i] * 100
 
                 # 解析听牌手牌（流局听牌获得奖励）
                 tenpai_hands = {}
@@ -634,7 +636,8 @@ class MjlogParserV2(MjlogParser):
                 sc_str   = attrs.get("sc", "")
                 deltas   = _parse_score_changes(sc_str) if sc_str else [0,0,0,0]
                 for i in range(4):
-                    current_scores[i] += deltas[i]
+                    # 天凤 sc 的 delta 单位是 100 点；current_scores 是实际点数，必须 ×100
+                    current_scores[i] += deltas[i] * 100
                 owari = attrs.get("owari", "")
                 events.append({
                     "type":      "hora",
@@ -655,7 +658,8 @@ class MjlogParserV2(MjlogParser):
                 sc_str = attrs.get("sc", "")
                 deltas = _parse_score_changes(sc_str) if sc_str else [0,0,0,0]
                 for i in range(4):
-                    current_scores[i] += deltas[i]
+                    # 天凤 sc 的 delta 单位是 100 点；current_scores 是实际点数，必须 ×100
+                    current_scores[i] += deltas[i] * 100
                 tenpai = {}
                 for i in range(4):
                     hs = attrs.get(f"hai{i}", "")

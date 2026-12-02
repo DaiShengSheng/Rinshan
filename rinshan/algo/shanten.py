@@ -23,6 +23,11 @@ try:
 except ImportError:
     _USING_RUST = False
 
+try:
+    from libriichi import calc_waits as _rust_calc_waits
+except ImportError:          # 旧版 libriichi 没有该接口时自动降级
+    _rust_calc_waits = None
+
 
 def _pack_counts(counts: Iterable[int]) -> bytes:
     """
@@ -42,24 +47,64 @@ def _calc_shanten_cached(packed: bytes, meld_count: int) -> int:
     return min(normal, chiitoitsu, kokushi)
 
 
+@lru_cache(maxsize=200_000)
+def _calc_shanten_rust(packed: bytes, len_div3: int) -> int:
+    """Rust 路径的缓存层。
+
+    标注时同一手牌会被反复查询（34 种摸牌的待张枚举、向听判定、振听检查等），
+    把 (counts, len_div3) 打包成 bytes 做 key，可消掉大量重复调用。
+    """
+    return int(_rust_calc_shanten(packed, len_div3))
+
+
 def calc_shanten(counts: list[int], meld_count: int = 0) -> int:
     """
     计算向听数
 
     Args:
-        counts:     34 维牌计数向量（deaka）
-        meld_count: 已有副露数
+        counts:     34 维牌计数向量（deaka，仅包含*手牌*，不含副露）
+        meld_count: 已有副露数（0-4）
 
     Returns:
         向听数（-1 = 已和）
+
+    Note:
+        libriichi 的 Rust 绑定第二个参数是 `len_div3`（手牌中 3 张组数，
+        封闭手牌为 4，每副露 -1），不是副露数。这里两者的换算必须显式做，
+        否则向听数会系统性偏低（旧代码传 meld_count 导致 13 张听牌手返回 -1）。
     """
     if _USING_RUST:
         # bytes(counts) is ~20x faster than bytes(int(c) for c in counts)
         # counts is always list[int] in practice; the cast is free
-        return int(_rust_calc_shanten(bytes(counts), meld_count))
+        return _calc_shanten_rust(bytes(counts), 4 - int(meld_count))
     # Important: counts is frequently mutated by callers during enumeration.
     # Never cache on the list object itself; cache on a packed snapshot.
     return _calc_shanten_cached(_pack_counts(counts), int(meld_count))
+
+
+@lru_cache(maxsize=200_000)
+def _calc_waits_rust(packed: bytes, len_div3: int) -> tuple[int, ...]:
+    return tuple(int(x) for x in _rust_calc_waits(packed, len_div3))
+
+
+def calc_waits(counts: list[int], meld_count: int = 0) -> list[int]:
+    """返回听牌手牌的待张 tile_id 列表（34 种加牌枚举，Rust 批量实现）。
+
+    等价于对 34 种加牌分别调用 calc_shanten 并检查是否 -1，但只走一次
+    Rust 调用，标注热点（opp_wait / deal_in_risk / 振听）可显著加速。
+    """
+    if _USING_RUST and _rust_calc_waits is not None:
+        return list(_calc_waits_rust(bytes(counts), 4 - int(meld_count)))
+
+    # 纯 Python / 旧版 libriichi 降级路径
+    waits: list[int] = []
+    c = list(counts)
+    for t in range(34):
+        c[t] += 1
+        if calc_shanten(c, meld_count) == -1:
+            waits.append(t)
+        c[t] -= 1
+    return waits
 
 
 # ─────────────────────────────────────────────

@@ -46,7 +46,12 @@ except ImportError:
     _LIBRIICHI_AVAILABLE = False
     LRPlayerState = None  # type: ignore
 
-from rinshan.self_play.agent import RinshanAgent, BaseAgent
+from rinshan.self_play.agent import (
+    RinshanAgent,
+    BaseAgent,
+    _replay_events_to_state,
+    _advance_state_with_events,
+)
 from rinshan.engine.action import (
     ActionType, encode_action, Action,
     chi_type_to_idx,
@@ -227,74 +232,101 @@ def _convert_pai_fields_for_lr(ev: dict) -> dict:
     return ev
 
 
-def _fix_naki_consumed(resp: dict, ps) -> dict:
+def _fix_naki_consumed(resp: dict, ps, tehai=None, akas=None) -> dict:
     """
-    将 chi/pon/daiminkan 的 consumed 字段规范化为 libriichi 格式。
+    用 Rust 权威手牌修正 chi/pon/daiminkan 的 consumed。
 
-    设计原则：
-    - consumed 的 tile_id 由 Rust pending.can_chi/pon 保证合法（Rust 已验证手牌存在）
-    - 赤宝牌处理：始终使用普通牌格式（不用 5xr），Rust validate_reaction 只检查 deaka 后
-      的 tehai[tid]>0，普通牌格式永远安全。
-      （tracker.akas_in_hand 可能与 Rust 不同步，用赤宝牌有误报风险）
-    - 字牌格式从 Rinshan "xz" 转换为 LR "E/S/W/N/P/F/C"
+    关键目标：
+    1. 发给 Rust 的 consumed 必须合法；
+    2. 同时保持 mjai-reviewer / killerducky 前端可重建手牌，避免出现
+       "removeFromArray: Value XX not in array ..." 之类错误；
+    3. 因此不能再把所有 5 统一降成普通牌，必须在赤/非赤之间选择一个
+       “当前手里真实存在”的版本。
+
+    ``tehai`` / ``akas`` 优先使用 Rust pending 下发的权威快照（决策时刻的真实
+    手牌）；``ps``（tracker 的 PlayerState）仅在快照缺失时兜底，避免并行多局
+    时 tracker 与 Rust 实际状态漂移。
     """
     rtype = resp.get("type")
     if rtype not in ("chi", "pon", "daiminkan"):
         return resp
 
-    def _safe_str(tid: int) -> str:
-        """返回 tid 对应的普通牌 LR 格式字符串（非赤宝牌）。"""
+    def _lr_plain(tid: int) -> str:
         return _LR_PAI_STRINGS[tid] if tid < 34 else "?"
 
-    # ── 获取 pai 的 tile_id ──────────────────────────────
-    pai_raw = resp.get("pai", "")
-    pai_lr  = _TILE_RINSHAN_TO_LR.get(pai_raw, pai_raw)
-    if pai_lr in _TILE_LR_TO_RINSHAN:
-        pai_tid, _ = _TILE_LR_TO_RINSHAN[pai_lr]
-    else:
+    def _lr_aka(tid: int) -> str | None:
+        return {4: "5mr", 13: "5pr", 22: "5sr"}.get(tid)
+
+    def _to_tid_and_prefer_aka(tile_raw: str) -> tuple[int | None, bool]:
+        tile_lr = _TILE_RINSHAN_TO_LR.get(tile_raw, tile_raw)
+        prefer_aka = tile_lr in ("5mr", "5pr", "5sr") or tile_raw in ("0m", "0p", "0s")
+        if tile_lr in _TILE_LR_TO_RINSHAN:
+            tid, _ = _TILE_LR_TO_RINSHAN[tile_lr]
+            return tid, prefer_aka
         try:
             from rinshan.tile import Tile as _T
-            pai_tid = _T.from_mjai(pai_lr).tile_id
+            return _T.from_mjai(tile_lr).tile_id, prefer_aka
         except Exception:
-            return resp
+            return None, prefer_aka
+
+    # 当前 Rust 权威手牌快照（pending 快照优先，tracker 兜底）
+    if tehai is not None and len(tehai) == 34:
+        rem_counts = list(tehai)
+    else:
+        rem_counts = list(ps.tehai)
+    if akas is not None and len(akas) == 3:
+        rem_akas = list(akas)
+    else:
+        rem_akas = list(ps.akas_in_hand)
+
+    def _pick_from_hand(tid: int, prefer_aka: bool = False) -> str:
+        if tid < 0 or tid >= len(rem_counts):
+            return _lr_plain(tid)
+        if rem_counts[tid] <= 0:
+            return _lr_aka(tid) if prefer_aka and _lr_aka(tid) else _lr_plain(tid)
+
+        aka_idx = {4: 0, 13: 1, 22: 2}.get(tid)
+        if aka_idx is not None and rem_akas[aka_idx]:
+            # 若明确偏好赤牌，或当前这一张就是该 tile_id 的唯一剩余副本，则取赤牌。
+            if prefer_aka or rem_counts[tid] == 1:
+                rem_counts[tid] -= 1
+                rem_akas[aka_idx] = False
+                aka = _lr_aka(tid)
+                if aka is not None:
+                    return aka
+        rem_counts[tid] -= 1
+        return _lr_plain(tid)
+
+    consumed_raw = list(resp.get("consumed", []))
 
     if rtype in ("pon", "daiminkan"):
         n_consumed = 2 if rtype == "pon" else 3
-        new_consumed = [_safe_str(pai_tid)] * n_consumed
-        if new_consumed != resp.get("consumed"):
+        # 对 pon / daiminkan，consumed 的 tile_id 都应与 pai 相同，但赤/非赤要从当前手牌真实选择。
+        pai_tid, _pai_pref_aka = _to_tid_and_prefer_aka(resp.get("pai", ""))
+        if pai_tid is None:
+            return resp
+        raw_prefs = [_to_tid_and_prefer_aka(x)[1] for x in consumed_raw[:n_consumed]]
+        while len(raw_prefs) < n_consumed:
+            raw_prefs.append(False)
+        new_consumed = [_pick_from_hand(pai_tid, raw_prefs[i]) for i in range(n_consumed)]
+        if new_consumed != consumed_raw:
             resp = dict(resp)
             resp["consumed"] = new_consumed
         return resp
 
-    # chi: 将 consumed 各牌转为 LR 普通牌格式
-    consumed_raw = resp.get("consumed", [])
+    # chi：逐张按当前手牌选择真实存在的版本（特别是 5m/5p/5s 的赤牌）
     if len(consumed_raw) != 2:
         return resp
 
-    new_consumed = []
-    changed = False
+    new_consumed: list[str] = []
     for c_raw in consumed_raw:
-        c_lr = _TILE_RINSHAN_TO_LR.get(c_raw, c_raw)
-        if c_lr in _TILE_LR_TO_RINSHAN:
-            tid, _ = _TILE_LR_TO_RINSHAN[c_lr]
-        else:
-            try:
-                from rinshan.tile import Tile as _T
-                tid = _T.from_mjai(c_lr).tile_id
-            except Exception:
-                new_consumed.append(c_raw)
-                continue
-        new_c = _safe_str(tid)
-        if new_c != c_raw:
-            changed = True
-        new_consumed.append(new_c)
+        tid, prefer_aka = _to_tid_and_prefer_aka(c_raw)
+        if tid is None:
+            new_consumed.append(c_raw)
+            continue
+        new_consumed.append(_pick_from_hand(tid, prefer_aka))
 
-    if changed:
-        resp = dict(resp)
-        resp["consumed"] = new_consumed
-    return resp
-
-    if new_consumed != list(consumed_raw):
+    if new_consumed != consumed_raw:
         resp = dict(resp)
         resp["consumed"] = new_consumed
     return resp
@@ -597,18 +629,40 @@ class LibriichiBoostedAgent(RinshanAgent):
         # seat -> _LRStateTracker
         self._lr_trackers: dict[tuple, _LRStateTracker] = {}
 
+    def reset_caches(self) -> None:
+        """清空 Python 侧按 game_key 分桶的状态缓存。
+
+        Rust arena 每次 ``py_self_play`` / ``py_vs_py`` 调用都会新建
+        ``RinshanBatchAgent``（agent_id 递增 → _game_key 全部更换），而 Rust
+        arena 不会调用 Python 的 ``on_game_end``，因此长期训练循环里若不清空，
+        ``_lr_trackers`` / ``_state_cache`` 会随对局数持续增长。
+        建议每次 arena 调用返回后调用本方法（或按需自行清理）。
+        """
+        self._state_cache.clear()
+        self._lr_trackers.clear()
+        pending_riichi = getattr(self, "_pending_riichi_discard", None)
+        if pending_riichi is not None:
+            pending_riichi.clear()
+
     def _get_lr_tracker(self, seat: int, game_key: str,
                         player_events: list[dict]) -> _LRStateTracker:
-        """按 (stable_game_key, seat) 获取或创建 tracker，增量更新事件。
+        """按 (完整 _game_key, seat) 获取或创建 tracker，增量更新事件。
 
-        国切换检测逻辑（修复版）：
+        Rust 下发的 _game_key 形如 ``rust:{agent_id}:g{counter}:i{slot}``：
+        - agent_id 在进程内唯一，g{counter} 按对局批次递增，i{slot} 是 batch 内的
+          玩家槽位；
+        - 整局（跨小局、跨立直）内该 key 保持不变。
+
+        因此这里直接使用**完整 key** 作为缓存键，不再截断 ":i" 前缀。旧实现
+        只取 ":i" 前的稳定前缀，会让同一 batch 内不同并行对局共享 tracker，
+        造成严重状态串扰（连续的 tsumo / 手牌漂移）。
+
+        局切换检测逻辑（修复版）：
         1. player_events 第一条是 start_kyoku → 必须全量重置（新局开始）
         2. len(player_events) < tracker._n_events → 日志被清空，全量重置
         3. 否则增量更新
         """
-        _ri = game_key.find(":i")
-        stable_key = game_key[:_ri] if _ri != -1 else game_key
-        cache_key = (stable_key, seat)
+        cache_key = (game_key, seat)
         tracker = self._lr_trackers.get(cache_key)
         if tracker is None:
             tracker = _LRStateTracker(seat)
@@ -629,6 +683,40 @@ class LibriichiBoostedAgent(RinshanAgent):
         else:
             tracker.feed(player_events)
         return tracker
+
+    def _get_cached_state(self, seat: int, player_events: list[dict], pending: dict):
+        """与父类相同的事件重放状态缓存，但缓存键使用完整 ``_game_key``。
+
+        父类 ``RinshanAgent._get_cached_state`` 会截断 ":iK" 后缀，导致同一
+        Agent 实例在 parallel_games>1 时不同对局共享 GameState。Rust 侧新的
+        game_key 已保证每个 (agent, game, slot) 唯一且在整局内稳定，这里据此
+        修正 Python 侧的状态缓存键。
+        """
+        game_key = str(pending.get("_game_key", "default"))
+        cache_key = (game_key, seat)
+        cached = self._state_cache.get(cache_key)
+
+        # 新局检测：Rust end_kyoku() 会清空 logs[]，导致 player_events = []。
+        # 下一局 start_kyoku 事件追加后强制全量重放，避免沿用上一局残留状态。
+        is_new_kyoku = (
+            cached is not None
+            and bool(player_events)
+            and player_events[0].get("type") == "start_kyoku"
+        ) or (
+            cached is not None
+            and len(player_events) < int(cached["n_events"])
+        )
+
+        if cached is None or is_new_kyoku:
+            state = _replay_events_to_state(player_events, seat)
+        else:
+            state = cached["state"]
+            n_events = int(cached["n_events"])
+            if len(player_events) > n_events:
+                state = _advance_state_with_events(state, player_events[n_events:], pov_seat=seat)
+
+        self._state_cache[cache_key] = {"state": state, "n_events": len(player_events)}
+        return state
 
     def react_batch_requests(
         self, requests: list[tuple[int, list[dict], dict]]
@@ -660,9 +748,6 @@ class LibriichiBoostedAgent(RinshanAgent):
 
         for i, (seat, player_events, pending) in enumerate(requests):
             game_key = str(pending.get("_game_key", "default"))
-            _ri = game_key.find(":i")
-            stable_gk = game_key[:_ri] if _ri != -1 else game_key
-            riichi_key = (stable_gk, seat)
 
             # ── 候选生成（Rust）──────────────────────────────
             tracker = self._get_lr_tracker(seat, game_key, player_events)
@@ -674,19 +759,29 @@ class LibriichiBoostedAgent(RinshanAgent):
             # 直接反向扫描本轮 Rust 传入的 player_events 末尾找最后一次该 seat 的摸牌事件。
             # 这是最可靠的方式：player_events 由 Rust 本轮下发，末尾就是当前局面。
             if ptype == "turn_action":
-                last_tsumo_pai: str | None = None
-                for ev in reversed(player_events):
-                    if ev.get("type") == "tsumo" and ev.get("actor") == seat:
-                        raw_pai = ev.get("pai", "")
-                        if raw_pai and raw_pai != "?":
-                            # 转成 libriichi 格式（字牌/赤宝牌可能是 Rinshan 格式 1z/0s）
-                            last_tsumo_pai = _TILE_RINSHAN_TO_LR.get(raw_pai, raw_pai)
-                        break
-                    elif ev.get("type") in ("dahai", "chi", "pon", "daiminkan",
-                                            "kakan", "ankan", "reach"):
-                        # 到了弃牌/副露/立直就说明摸牌已被消耗
-                        if ev.get("actor") == seat:
+                # 优先使用 Rust pending 下发的权威 last_tsumo（Rinshan 记法，
+                # 例如 "3m"/"0p"），避免依赖 Python 侧反向扫描事件造成漂移。
+                if "last_tsumo" in pending:
+                    raw_last_tsumo = pending.get("last_tsumo")
+                    last_tsumo_pai: str | None = (
+                        None if raw_last_tsumo is None
+                        else _TILE_RINSHAN_TO_LR.get(raw_last_tsumo, raw_last_tsumo)
+                    )
+                else:
+                    # 兼容旧版 Rust：反向扫描本轮事件末尾的最后一次该 seat 摸牌。
+                    last_tsumo_pai = None
+                    for ev in reversed(player_events):
+                        if ev.get("type") == "tsumo" and ev.get("actor") == seat:
+                            raw_pai = ev.get("pai", "")
+                            if raw_pai and raw_pai != "?":
+                                # 转成 libriichi 格式（字牌/赤宝牌可能是 Rinshan 格式 1z/0s）
+                                last_tsumo_pai = _TILE_RINSHAN_TO_LR.get(raw_pai, raw_pai)
                             break
+                        elif ev.get("type") in ("dahai", "chi", "pon", "daiminkan",
+                                                "kakan", "ankan", "reach"):
+                            # 到了弃牌/副露/立直就说明摸牌已被消耗
+                            if ev.get("actor") == seat:
+                                break
                 # 始终注入（包括 None），让 _token_to_mjai 统一走 rust 路径：
                 # - last_tsumo_pai is not None → 正常 tsumogiri 判断
                 # - last_tsumo_pai is None     → 强制 tsumogiri=False（吃/碰/杠/立直后无摸牌）
@@ -697,43 +792,6 @@ class LibriichiBoostedAgent(RinshanAgent):
             # libriichi 的 PlayerState.last_cans 已经很准，但这里仍用 pending
             # 做最后 reconcile，避免 Python 侧误产生 Rust 不接受的动作。
             if ptype == "turn_action":
-                # ── 立直宣言后强制弃牌 ───────────────────────────────────
-                # Rust 在收到 reach 后会再发一次 turn_action 要弃牌。
-                # pending 的 can_riichi 此时可能仍为 True，所以用内部状态追踪。
-                if riichi_key in self._pending_riichi_discard:
-                    self._pending_riichi_discard.discard(riichi_key)
-                    vd = pending.get("valid_discards")
-                    if vd:
-                        disc_cands: list[int] = []
-                        seen_d: set[int] = set()
-                        for _pai in vd:
-                            tok = _VALID_DISCARD_TOKEN_MAP.get(_pai)
-                            if tok is not None and tok not in seen_d:
-                                seen_d.add(tok)
-                                disc_cands.append(tok)
-                        disc_cands.sort()
-                        candidates = disc_cands
-                    else:
-                        candidates = [t for t in candidates
-                                      if DISCARD_OFFSET <= t < DISCARD_OFFSET + 37]
-                    if not candidates:
-                        vd2 = pending.get("valid_discards")
-                        if vd2:
-                            responses[i] = {"type": "dahai", "actor": seat,
-                                            "pai": vd2[0], "tsumogiri": False}
-                        else:
-                            responses[i] = {"type": "pass", "actor": seat}
-                        continue
-                    state = self._get_cached_state(seat, player_events, pending)
-                    ann = _state_to_annotation(state, seat, player_events, candidates)
-                    batch_indices.append(i)
-                    batch_encoded.append(self._encoder.encode(ann))
-                    batch_candidates.append(candidates)
-                    batch_pending.append(pending)
-                    batch_seats.append(seat)
-                    batch_states.append(state)
-                    continue
-
                 # 先把普通弃牌候选替换成 Rust 权威 valid_discards
                 candidates = _replace_discard_candidates_with_valid_discards(candidates, pending)
 
@@ -810,9 +868,6 @@ class LibriichiBoostedAgent(RinshanAgent):
             )
             if quick is not None:
                 responses[i] = quick
-                # quick path 如果发出了 reach，同样需要记录强制弃牌
-                if quick.get("type") == "reach":
-                    self._pending_riichi_discard.add((stable_gk, seat))
                 dbg_path = os.environ.get("RINSHAN_ACTION_TRACE")
                 if dbg_path and quick.get("type") != "pass":
                     with open(dbg_path, "a", encoding="utf-8") as f:
@@ -841,7 +896,8 @@ class LibriichiBoostedAgent(RinshanAgent):
                     if vd:
                         responses[i] = {
                             "type": "dahai", "actor": seat,
-                            "pai": vd[0], "tsumogiri": False,
+                            "pai": vd[0],
+                            "tsumogiri": pending.get("last_tsumo") == vd[0],
                         }
                     elif pending.get("can_tsumo"):
                         responses[i] = {"type": "hora", "actor": seat, "target": seat}
@@ -902,9 +958,9 @@ class LibriichiBoostedAgent(RinshanAgent):
                     q_values=q_values[local_i],
                     candidates=candidates,
                 )
-                # 模型选了 ankan：consumed 直接从 token 计算，不依赖 tracker
-                # Rust build_candidates 里 can_ankan=true 已保证手牌有 4 张，
-                # 与 chi/pon 相同原则：不用赤宝牌格式，只发普通牌，Rust 保证 deaka 合法
+                # 模型选了 ankan：consumed 直接按 deaka tile_id 生成。
+                # 赤宝牌身份由 Rust 侧 canonicalize_event() 依据权威手牌重写，
+                # 这里保持与旧协议一致的普通牌占位即可。
                 if responses[orig_i].get("type") == "ankan":
                     tid = chosen_token - ANKAN_OFFSET   # deaka tile_id (0-33)
                     plain = _LR_PAI_STRINGS[tid] if tid < 34 else "?"
@@ -913,12 +969,6 @@ class LibriichiBoostedAgent(RinshanAgent):
                         "actor": batch_seats[local_i],
                         "consumed": [plain] * 4,
                     }
-                # 如果模型选了 reach，记录该座位需要一次强制弃牌
-                if responses[orig_i].get("type") == "reach":
-                    _gk = str(batch_pending[local_i].get("_game_key", "default"))
-                    _ri2 = _gk.find(":i")
-                    _stable_gk = _gk[:_ri2] if _ri2 != -1 else _gk
-                    self._pending_riichi_discard.add((_stable_gk, batch_seats[local_i]))
                 dbg_path = os.environ.get("RINSHAN_ACTION_TRACE")
                 if dbg_path and responses[orig_i].get("type") in {"reach", "hora", "chi", "pon", "daiminkan", "ankan", "kakan", "dahai", "pass"}:
                     with open(dbg_path, "a", encoding="utf-8") as f:
@@ -949,16 +999,26 @@ class LibriichiBoostedAgent(RinshanAgent):
                 # 从 valid_discards 恢复，避免触发连续 tsumo
                 vd = pend_i.get("valid_discards")
                 if vd and pend_i.get("type") == "turn_action":
-                    r = {"type": "dahai", "actor": seat_i, "pai": vd[0], "tsumogiri": False}
+                    r = {
+                        "type": "dahai", "actor": seat_i, "pai": vd[0],
+                        "tsumogiri": pend_i.get("last_tsumo") == vd[0],
+                    }
                 else:
                     r = {"type": "pass", "actor": seat_i}
-            # 修正 chi/pon/daiminkan consumed（用 Rust 权威手牌）
+            # 修正 chi/pon/daiminkan consumed：优先使用 Rust pending 下发的
+            # tehai/akas 权威快照（决策时刻的真实手牌），tracker 的 PlayerState
+            # 仅作兜底。最终赤牌身份仍由 Rust 侧 canonicalize_event() 校正。
             if r.get("type") in ("chi", "pon", "daiminkan"):
                 seat_i, player_events_i, pending_i = requests[i]
                 game_key_i = str(pending_i.get("_game_key", "default"))
                 tr_i = self._get_lr_tracker(seat_i, game_key_i, player_events_i)
                 if tr_i.ps is not None:
-                    r = _fix_naki_consumed(r, tr_i.ps)
+                    r = _fix_naki_consumed(
+                        r,
+                        tr_i.ps,
+                        tehai=pending_i.get("tehai"),
+                        akas=pending_i.get("akas"),
+                    )
             final.append(_convert_pai_fields_for_lr(r))
         return final
 

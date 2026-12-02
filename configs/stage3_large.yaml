@@ -1,21 +1,13 @@
-﻿# Stage 3: 离线 IQL (Large 规模)
-
+# Stage 3: 离线 IQL (Large 规模)
+#
+# 与 stage3_base.yaml 同一套 schema：独立 policy head、每步 EMA target、
+# val BC + arena 双门禁；立直专项死参数已删除。
 stage: 3
 model_preset: large
-stage1_ckpt: checkpoints/stage1_large/best.pt
-stage2_ckpt: checkpoints/stage2_large/best.pt
+use_policy_head: true
+stage2_ckpt: ${RINSHAN_CKPT_DIR}/stage2_large/best.pt
 
-# RIICHI embedding 初始化（true=老版S1/S2噪声需要reinit，false=新版S1/S2已有信号）
-reinit_riichi_embed: false
-# Stage3: 普通打牌保持稳定，仅对可立直局面提升学习密度
-riichi_legal_sample_weight: 3.0
-riichi_bc_scale: 0.0
-stage3_anchor_weight: 0.2
-stage3_anchor_temperature: 1.0
-riichi_rank_weight: 0.1
-riichi_margin: 0.2
-
-data_dir: data/annotated_grp
+data_dir: ${RINSHAN_DATA_DIR}/annotated_grp
 val_ratio: 0.02
 shuffle_buffer: 5000
 
@@ -23,11 +15,12 @@ lr: 1e-5
 weight_decay: 0.01
 warmup_steps: 1000
 total_steps: 200_000
+cosine_t_max: 199000   # = 200000 - warmup(1000)
 batch_size: 128
 grad_accum_steps: 8       # 等效 batch=1024
 max_grad_norm: 1.0
 
-# IQL 超参
+gamma: 0.99
 cql_weight: 0.1
 bc_weight: 0.2
 reward_clip: 20.0
@@ -39,19 +32,29 @@ game_expectile: 0.95
 hand_expectile: 0.70
 game_reward_weight: 1.0
 hand_reward_weight: 1.0
-target_update_every: 100
+
+belief_weight: 0.5
+belief_pos_weight: 2.4
+wait_weight: 0.1
+
+target_update_every: 1
+target_ema_tau: 0.01
+
+val_batches: 50
+best_bc_tolerance: 0.03
+
 arena_gate_games: 200
-arena_parallel_games: 64
-arena_parallel_groups: 16
 arena_gate_every: 5
 arena_gate_rank_delta_threshold: 0.0
-arena_gate_baseline_ckpt: checkpoints/stage2_large/best.pt
+arena_gate_baseline_ckpt: ${RINSHAN_CKPT_DIR}/stage2_large/best.pt
+arena_parallel_groups: 16
+arena_seed: 1234
 
 dtype: bfloat16
 amp: true
 compile: true
 
-save_dir: checkpoints/stage3_large
+save_dir: ${RINSHAN_CKPT_DIR}/stage3_large
 save_every: 5000
 log_every: 100
 val_every: 2000

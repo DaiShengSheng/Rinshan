@@ -60,6 +60,23 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# libriichi 已知手牌状态 bug 的「明确」错误信息白名单
+#
+# 只允许这些明确的 libriichi 手牌一致性错误被跳过。不要加入
+# "failed" / "assertion" / "invalid action" 这类宽字符串：PyO3 会把任意
+# Python 异常（例如 PermissionError）包装成 "... call failed"，
+# 宽匹配会把真实故障静默吞掉（本次实测曾出现并行自对弈「静默完成 0 局」）。
+# ─────────────────────────────────────────────────────────────────────────────
+_LIBRIICHI_HAND_ERRS = (
+    "is not in hand",
+    "cannot tsumogiri",
+    "not a hora hand",
+    "capacity overflow",
+    "fuuro overflow",
+)
+
+
 def _libriichi_available() -> bool:
     """检测 libriichi Rust 扩展是否可用"""
     try:
@@ -112,6 +129,10 @@ def parse_args():
                    help="贪心解码（argmax，不随机）")
     p.add_argument("--n_agents",      type=int, default=1,
                    help="ai 模式：参与自对弈的 AI agent 数量（1=自我对局，4=四家各自独立）")
+    p.add_argument("--token_protocol", action=__import__("argparse").BooleanOptionalAction,
+                   default=True,
+                   help="Rust 后端下使用 Rust token 协议（Rust 编码/候选/状态，Python 只做前向）；"
+                        "关闭则回退旧的 Python 重放+编码路径（仅调试/对拍用）")
     # 日志 / 显示控制
     p.add_argument("--log_dir",       type=str, default=None,
                    help="保存每局 mjai 原始日志的目录（仅 Rust 后端 versus 模式支持，用于复盘调试）")
@@ -130,10 +151,19 @@ def load_model(ckpt_path: str, preset: str, device: str):
     from rinshan.constants import MODEL_CONFIGS
 
     cfg_dict = MODEL_CONFIGS[preset]
-    cfg = TransformerConfig(**cfg_dict)
-    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False)
 
     state = torch.load(ckpt_path, map_location=device)
+    # checkpoint 里保存的训练配置决定架构（例如是否带独立 policy head）。
+    ckpt_cfg = state.get("config", {}) if isinstance(state, dict) else {}
+    use_policy_head = bool(ckpt_cfg.get("use_policy_head", False))
+
+    cfg = TransformerConfig(**cfg_dict)
+    model = RinshanModel(
+        transformer_cfg=cfg,
+        use_belief=True,
+        use_aux=False,
+        use_policy_head=use_policy_head,
+    )
     # 兼容不同的 checkpoint 格式
     if "model_state_dict" in state:
         state = state["model_state_dict"]
@@ -158,6 +188,23 @@ def load_model(ckpt_path: str, preset: str, device: str):
     return model
 
 
+def token_protocol_available() -> bool:
+    """当前安装的 libriichi 是否支持 Rust token 协议（新 build 才带 debug 编码入口）。"""
+    try:
+        import libriichi
+        return bool(hasattr(libriichi, "rinshan_encode_debug"))
+    except Exception:
+        return False
+
+
+def use_token_protocol(args) -> bool:
+    if not getattr(args, "token_protocol", False):
+        return False
+    if getattr(args, "no_rust", False):
+        return False
+    return token_protocol_available()
+
+
 def build_agents(args):
     """根据参数构建 agent 列表"""
     from rinshan.self_play.agent import RandomAgent, RinshanAgent
@@ -178,7 +225,14 @@ def build_agents(args):
     model = load_model(args.ckpt, args.model_preset, args.device)
     n = max(1, min(args.n_agents, 4))
     agents = []
-    AgentCls = LibriichiBoostedAgent if libriichi_available() else RinshanAgent
+    if use_token_protocol(args):
+        from rinshan.self_play.token_agent import RinshanTorchAgent
+        print("[+] Rust token 协议：Python 仅做模型前向（状态/候选/token 编码全在 Rust）")
+        AgentCls = RinshanTorchAgent
+        agent_kwargs = {}
+    else:
+        AgentCls = LibriichiBoostedAgent if libriichi_available() else RinshanAgent
+        agent_kwargs = {"enable_rule_based_agari_guard": True}
     for i in range(n):
         agents.append(AgentCls(
             model       = model,
@@ -187,7 +241,7 @@ def build_agents(args):
             temperature = args.temperature,
             top_p       = args.top_p,
             greedy      = args.greedy,
-            enable_rule_based_agari_guard = True,
+            **agent_kwargs,
         ))
     return agents
 
@@ -197,13 +251,19 @@ def _build_versus_agent_pair_from_models(args, model_ch, model_bl):
     from rinshan.self_play.agent import RinshanAgent
     from rinshan.self_play.libriichi_agent import LibriichiBoostedAgent, libriichi_available
 
-    AgentCls = LibriichiBoostedAgent if libriichi_available() else RinshanAgent
+    if use_token_protocol(args):
+        from rinshan.self_play.token_agent import RinshanTorchAgent
+        AgentCls = RinshanTorchAgent
+        agent_kwargs = {}
+    else:
+        AgentCls = LibriichiBoostedAgent if libriichi_available() else RinshanAgent
+        agent_kwargs = {"enable_rule_based_agari_guard": True}
     agent_ch = AgentCls(model_ch, name="ch", device=args.device,
                         temperature=args.temperature, top_p=args.top_p, greedy=args.greedy,
-                        enable_rule_based_agari_guard=True)
+                        **agent_kwargs)
     agent_bl = AgentCls(model_bl, name="bl", device=args.device,
                         temperature=args.temperature, top_p=args.top_p, greedy=args.greedy,
-                        enable_rule_based_agari_guard=True)
+                        **agent_kwargs)
     return agent_ch, agent_bl
 
 
@@ -564,9 +624,15 @@ def _collect_mjson(log_dir: str, output_dir: str, n_games: int, label: str = "ga
     src_dir = Path(log_dir)
     out_dir = Path(output_dir)
 
-    gz_files = sorted(src_dir.glob("*.json.gz"))
+    if not src_dir.is_dir():
+        print(f"[!] log_dir 不存在: {src_dir}，跳过 mjson 转存")
+        return
+
+    # 递归查找：f6436e3 之后 versus 日志写到 worker_XX/ 子目录，
+    # 非递归 glob 会永远找不到文件导致 --mode versus --mjson 静默不导出。
+    gz_files = sorted(src_dir.rglob("*.json.gz"))
     if not gz_files:
-        print("[!] log_dir 中没有找到 .json.gz 文件，跳过 mjson 转存")
+        print(f"[!] {src_dir}（含子目录）中没有找到 .json.gz 文件，跳过 mjson 转存")
         return
 
     # 每局 Rust 可能产生 _a / _b 两个文件（TwoVsTwo），取 _a 即可（全知视角一致）
@@ -578,6 +644,9 @@ def _collect_mjson(log_dir: str, output_dir: str, n_games: int, label: str = "ga
         if base not in seen_stems:
             seen_stems.add(base)
             mjson_files.append(gz)
+    n_dup = len(gz_files) - len(mjson_files)
+    print(f"[i] 源日志: {len(gz_files)} 个 .json.gz（含子目录），"
+          f"按 _a/_b 去重 {n_dup} 个，待导出 {len(mjson_files)} 局")
 
     multi = len(mjson_files) > 1
     if multi:
@@ -588,31 +657,41 @@ def _collect_mjson(log_dir: str, output_dir: str, n_games: int, label: str = "ga
         dest_dir = out_dir
         dest_dir.mkdir(parents=True, exist_ok=True)
 
+    converted = 0
+    failed    = 0
     for idx, gz_path in enumerate(mjson_files):
         base_name = f"{label}_{idx:04d}" if multi else label
         tenhou_path = dest_dir / f"{base_name}.json"
         mjai_path   = dest_dir / f"{base_name}.mjai"
+        try:
+            with gzip.open(gz_path, "rt", encoding="utf-8") as src:
+                events = [json.loads(ln) for ln in src if ln.strip()]
 
-        with gzip.open(gz_path, "rt", encoding="utf-8") as src:
-            events = [json.loads(ln) for ln in src if ln.strip()]
+            # 保存 MJAI 格式（每行一个 JSON，原始格式）
+            with open(mjai_path, "w", encoding="utf-8") as f:
+                for ev in events:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
-        # 保存 MJAI 格式（每行一个 JSON，原始格式）
-        with open(mjai_path, "w", encoding="utf-8") as f:
-            for ev in events:
-                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-
-        # 转换并保存 tenhou.net/6 格式
-        tenhou_data = mjai_events_to_tenhou(events)
-        with open(tenhou_path, "w", encoding="utf-8") as f:
-            json.dump(tenhou_data, f, ensure_ascii=False)
+            # 转换并保存 tenhou.net/6 格式
+            tenhou_data = mjai_events_to_tenhou(events)
+            with open(tenhou_path, "w", encoding="utf-8") as f:
+                json.dump(tenhou_data, f, ensure_ascii=False)
+            converted += 1
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            failed += 1
+            print(f"[!] mjson 转换失败，已跳过: {gz_path}")
 
     if multi:
-        print(f"[+] 已导出 {len(mjson_files)} 局 → {dest_dir}/")
+        print(f"[+] 已导出 {converted} 局 → {dest_dir}/")
         print(f"    tenhou.net/6 格式: {label}_XXXX.json")
         print(f"    MJAI 格式:         {label}_XXXX.mjai")
     else:
         print(f"[+] 已导出 tenhou格式 → {dest_dir / (label + '.json')}")
         print(f"    MJAI格式         → {dest_dir / (label + '.mjai')}")
+    if failed:
+        print(f"[!] 失败 {failed} 局（明细见上方 traceback）")
     print(f"    上传地址：https://tenhou.net/6/  （将 .json 拖入页面即可回放）")
 
 
@@ -634,12 +713,6 @@ def evaluate_versus_strength(args, log_dir_override=None) -> dict:
     preset2 = args.ckpt2_preset or args.model_preset
     model_ch = load_model(args.ckpt, args.model_preset, args.device)
     model_bl = load_model(args.ckpt2, preset2, args.device)
-
-    _LIBRIICHI_HAND_ERRS = (
-        "is not in hand", "cannot tsumogiri", "not a hora hand",
-        "capacity overflow", "fuuro overflow", "invalid action",
-        "assertion", "failed"
-    )
 
     worker_log_root = Path(effective_log_dir) if effective_log_dir else None
     if worker_log_root is not None:
@@ -677,6 +750,9 @@ def evaluate_versus_strength(args, log_dir_override=None) -> dict:
                 emsg = type(e).__name__ + ': ' + emsg
             if any(tag in emsg for tag in _LIBRIICHI_HAND_ERRS):
                 return {"ok": False, "seed": seed_i, "error": emsg}
+            # 非白名单异常：打印完整 traceback 后原样上抛，不允许静默跳过
+            import traceback
+            traceback.print_exc()
             raise
 
     all_results = []
@@ -779,6 +855,8 @@ def run_rust_versus(args) -> None:
     print(f"Challenger  平均顺位 {summary['challenger_avg_rank']:.3f}  {_rank_str(summary, 'challenger_')}  平均得分 {summary['challenger_avg_score']:.0f}")
     print(f"Baseline    平均顺位 {summary['baseline_avg_rank']:.3f}  {_rank_str(summary, 'baseline_')}  平均得分 {summary['baseline_avg_score']:.0f}")
     print(f"顺位差 Δ={delta:+.3f}  {verdict}")
+    if summary["skipped"]:
+        print(f"跳过局数（libriichi 手牌 bug）: {summary['skipped']}")
     print("="*58)
     _save_rust_results(all_results, args.output, args.compress)
 
@@ -817,11 +895,8 @@ def run_rust_selfplay(args) -> None:
     #   "X is not in hand" 或 "cannot tsumogiri" RuntimeError，
     # 原因是 libriichi 下发给 Python 的 start_kyoku.tehais 与
     # Rust 内部实际手牌存在间歇性不一致。
-    # workaround：跳过触发该 bug 的 seed（通常 <1%），继续生成后续局。
-    _LIBRIICHI_HAND_ERRS = ("is not in hand", "cannot tsumogiri", "not a hora hand",
-                              "capacity overflow", "fuuro overflow", "invalid action",
-                              "assertion", "failed")
-
+    # workaround：只跳过白名单内的明确手牌错误（见模块级 _LIBRIICHI_HAND_ERRS），
+    # 其余异常一律打印 traceback 后上抛。
     while generated < args.n_games:
         this_wave = min(args.parallel_games, args.n_games - generated)
         try:
@@ -844,6 +919,9 @@ def run_rust_selfplay(args) -> None:
                     print(f"\n[warn] libriichi hand-state bug @ seed={args.seed+generated-1}"
                           f"\uff0c\u5df2\u8df3\u8fc7\uff08\u5171\u8df3\u8fc7 {skipped} \u5c40\uff09", flush=True)
             else:
+                # 非白名单异常：打印完整 traceback 后上抛，不允许静默跳过
+                import traceback
+                traceback.print_exc()
                 raise
         except KeyboardInterrupt:
             raise
@@ -873,6 +951,8 @@ def run_rust_selfplay(args) -> None:
     print(f"\n{'='*68}")
     print(f"自对弈完成  {len(all_results)} 局 | 用时 {elapsed:.1f}s | "
           f"速度 {len(all_results)/elapsed:.2f} 局/s")
+    if skipped:
+        print(f"跳过局数（libriichi 手牌 bug）: {skipped}")
     print(f"{'─'*68}")
     print(f"{'名称':<16} {'平均顺位':>8} {'一位':>7} {'二位':>7} {'三位':>7} {'四位':>7} {'平均得分':>10}")
     print(f"{'─'*16} {'─'*8} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*10}")

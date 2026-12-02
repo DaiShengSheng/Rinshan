@@ -17,8 +17,10 @@ from rinshan.self_play.agent import RinshanAgent
 
 def load_model(ckpt_path: str, preset: str, device: str):
     cfg = TransformerConfig(**MODEL_CONFIGS[preset])
-    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False)
     state = torch.load(ckpt_path, map_location=device)
+    _cfg = state.get("config", {}) if isinstance(state, dict) else {}
+    _head = bool(_cfg.get("use_policy_head", False))
+    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False, use_policy_head=_head)
     if "model_state_dict" in state:
         state = state["model_state_dict"]
     elif "model" in state:

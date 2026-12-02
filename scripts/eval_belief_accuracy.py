@@ -53,8 +53,10 @@ def _strip_prefix(sd: dict) -> dict:
 
 def load_model(ckpt_path: str, device: torch.device, preset: str = "base") -> RinshanModel:
     cfg = TransformerConfig.from_preset(preset)
-    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False)
     raw = torch.load(ckpt_path, map_location=device, weights_only=True)
+    _cfg = raw.get("config", {}) if isinstance(raw, dict) else {}
+    _head = bool(_cfg.get("use_policy_head", False))
+    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False, use_policy_head=_head)
     sd = raw.get("model", raw.get("model_state_dict", raw))
     sd = _strip_prefix(sd)
     missing, unexpected = model.load_state_dict(sd, strict=False)

@@ -10,9 +10,9 @@
 
 model_preset: base
 # 用 Stage2 best.pt 初始化 — BC 已收敛到 93%，比 Stage1 少跑约 70k 步
-stage1_ckpt:  /root/autodl-tmp/rinshan/checkpoints/stage2_base/best.pt
+stage1_ckpt:  ${RINSHAN_CKPT_DIR}/stage2_base/best.pt
 
-data_dir:     /root/autodl-tmp/rinshan/data/annotated_v4
+data_dir:     ${RINSHAN_DATA_DIR}/annotated_v4
 val_ratio:    0.02
 shuffle_buffer: 15000
 seed: 42
@@ -42,7 +42,7 @@ amp:    true
 compile: false
 
 # 保存 & 日志
-save_dir:   /root/autodl-tmp/rinshan/checkpoints/oracle_base
+save_dir:   ${RINSHAN_CKPT_DIR}/oracle_base
 save_every: 5000
 log_every:  100
 val_every:  5000

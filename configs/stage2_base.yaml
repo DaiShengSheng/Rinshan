@@ -1,7 +1,14 @@
-# Stage 2: Oracle 蒸馏
+# Stage 2: Oracle 蒸馏（base 规模）
 #
 # 前置条件：必须先跑完 train_oracle.py
 #   python scripts/train_oracle.py configs/oracle_base.yaml
+#
+# 结构（Policy Head 重构后）：
+#   - 学生 use_policy_head: true，蒸馏 KL + BC 都作用在独立 policy logits 上；
+#   - Oracle 仍是纯 Q 模型（train_oracle.py 不启用 policy head）；
+#   - Stage1 权重缺失/词表不匹配/missing keys 时直接 raise（不再静默随机初始化）。
+#
+# 路径：相对路径以项目根目录 Rinshan/ 为基准；支持 ${ENV_VAR}，未设置会报错。
 #
 # ── 收敛目标（training log 里的量级，temperature=2.0 软化后）──────
 #   指标                  step~25k 实测  及格      目标      失败警告
@@ -11,16 +18,16 @@
 #   bel_recall            ~0.785        > 0.820   > 0.850   < 0.750 说明 belief 未收敛
 #
 # 注：score 理论下限 = min_KL + 0.3×BC_floor ≈ 0 + 0.3×0.19 = 0.057
-#     BC_floor 与 Oracle bc=0.20 相同，Student 已逼近全信息上限，正常现象。
 #     bel_recall 是判断 BeliefNet 是否真正收敛的核心指标。
 # ─────────────────────────────────────────────────────────────
 
 stage: 2
 model_preset: base
-stage1_ckpt:  /root/autodl-tmp/rinshan/checkpoints/stage1_base/best_v3.pt
-oracle_ckpt:  /root/autodl-tmp/rinshan/checkpoints/oracle_base/best.pt
+use_policy_head: true
+stage1_ckpt: ${RINSHAN_CKPT_DIR}/stage1_base/best.pt
+oracle_ckpt: ${RINSHAN_CKPT_DIR}/oracle_base/best.pt
 
-data_dir:    /root/autodl-tmp/rinshan/data/annotated_v4
+data_dir:    ${RINSHAN_DATA_DIR}/annotated_v4
 val_ratio:   0.02
 shuffle_buffer: 15000
 
@@ -40,7 +47,7 @@ compile: false
 dtype: bfloat16
 amp:   true
 
-save_dir:   /root/autodl-tmp/rinshan/checkpoints/stage2_base
+save_dir:   ${RINSHAN_CKPT_DIR}/stage2_base
 save_every: 5000
 log_every:  100
 val_every:  5000
@@ -48,3 +55,4 @@ patience:   8
 
 device:      cuda
 num_workers: 16
+pin_memory:  true

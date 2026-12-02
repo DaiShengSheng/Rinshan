@@ -79,6 +79,13 @@ class GameState:
     furiten_riichi:  list[bool] = field(default_factory=lambda: [False, False, False, False])
 
     # ── 当前动作玩家 ──────────────────────────
+    # 各家本局是否还未进行过自己的第一手（用于九种九牌判断；别人已打牌不影响）
+    self_first_turn: list[bool] = field(default_factory=lambda: [True, True, True, True])
+    # 喰い替え：吃/碰后的下一次弃牌禁止打出的 tile_id（deaka），摸牌/弃牌后清空
+    forbidden_tiles: list[set] = field(default_factory=lambda: [set(), set(), set(), set()])
+    # 岭上摸牌标记（杠后自摸）；用于岭上开花役，弃牌后清空
+    at_rinshan: list[bool] = field(default_factory=lambda: [False, False, False, False])
+
     current_player: int = 0
     last_discard:   Optional[Tile] = None
     last_draw:      Optional[Tile] = None

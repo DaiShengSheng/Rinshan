@@ -17,7 +17,7 @@ Usage:
     python scripts/diagnose_oracle.py \\
         --oracle_ckpt  checkpoints/oracle_base/best.pt \\
         --student_ckpt checkpoints/stage2_base/best.pt \\
-        --data_dir     /root/autodl-tmp/rinshan/data/annotated_v4 \\
+        --data_dir     ${RINSHAN_DATA_DIR}/annotated_v4 \\
         --n_batches    200
 """
 from __future__ import annotations
@@ -48,21 +48,34 @@ def strip(sd):
     return sd
 
 
+def _load_state_and_head(ckpt_path: str, device):
+    raw = torch.load(ckpt_path, map_location=device, weights_only=True)
+    head = bool(((raw.get("config") or {}) if isinstance(raw, dict) else {}).get("use_policy_head", False))
+    sd = strip(raw.get("model", raw.get("model_state_dict", raw)))
+    return sd, head
+
+
 def load_oracle(ckpt_path: str, preset: str, device):
     cfg = TransformerConfig.from_preset(preset)
     cfg.max_seq_len = MAX_ORACLE_SEQ_LEN
-    model = RinshanModel(transformer_cfg=cfg, use_belief=False, use_aux=False).to(device)
-    raw = torch.load(ckpt_path, map_location=device, weights_only=True)
-    model.load_state_dict(strip(raw.get("model", raw)), strict=False)
+    sd, use_policy_head = _load_state_and_head(ckpt_path, device)
+    model = RinshanModel(
+        transformer_cfg=cfg, use_belief=False, use_aux=False,
+        use_policy_head=use_policy_head,
+    ).to(device)
+    model.load_state_dict(sd, strict=False)
     model.eval()
     return model
 
 
 def load_student(ckpt_path: str, preset: str, device):
     cfg = TransformerConfig.from_preset(preset)
-    model = RinshanModel(transformer_cfg=cfg, use_belief=True, use_aux=False).to(device)
-    raw = torch.load(ckpt_path, map_location=device, weights_only=True)
-    model.load_state_dict(strip(raw.get("model", raw)), strict=False)
+    sd, use_policy_head = _load_state_and_head(ckpt_path, device)
+    model = RinshanModel(
+        transformer_cfg=cfg, use_belief=True, use_aux=False,
+        use_policy_head=use_policy_head,
+    ).to(device)
+    model.load_state_dict(sd, strict=False)
     model.eval()
     return model
 

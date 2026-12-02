@@ -1,4 +1,4 @@
-﻿"""
+"""
 MjaiSimulator — 消费 mjai 格式 JSON 事件流，生成 Annotation 序列
 
 流程：
@@ -11,18 +11,22 @@ MjaiSimulator — 消费 mjai 格式 JSON 事件流，生成 Annotation 序列
 """
 from __future__ import annotations
 
+import os
 import random
 from copy import deepcopy
 from typing import Iterator
 
 from rinshan.tile import Tile, hand_to_counts
-from rinshan.algo.shanten import calc_shanten
+from rinshan.algo.shanten import calc_shanten, calc_waits
 from rinshan.constants import (
     PROG_DISCARD_BASE, PROG_DISCARD_TSUMOGIRI_BASE,
     PROG_DRAW_BASE, PROG_RIICHI_BASE,
     PROG_CHI_BASE, PROG_PON_BASE, PROG_DAIMINKAN_BASE,
     PROG_ANKAN_BASE, PROG_KAKAN_BASE, PROG_NEWDORA_BASE,
     RIICHI_TOKEN,
+    DISCARD_OFFSET, CHI_OFFSET, PON_OFFSET, DAIMINKAN_OFFSET,
+    ANKAN_OFFSET, KAKAN_OFFSET,
+    TSUMO_AGARI_TOKEN, RON_AGARI_TOKEN, RYUKYOKU_TOKEN, PASS_TOKEN,
 )
 from .state   import GameState, PlayerView, ActionCandidate
 from .action  import (
@@ -30,6 +34,12 @@ from .action  import (
     encode_action, chi_type_to_idx,
 )
 from rinshan.data.annotation import Annotation, AuxTargets
+
+
+def _waits_of_hand(counts: list[int], meld_count: int) -> tuple[int, ...]:
+    """13 张手牌的待张列表（Rust 批量接口；内部带 LRU 缓存）。"""
+    return tuple(calc_waits(counts, meld_count))
+
 
 
 class MjaiSimulator:
@@ -93,15 +103,24 @@ class MjaiSimulator:
             elif etype in ("ankan", "kakan"):
                 new_anns = self._handle_kan(event, state, game_id)
                 kyoku_annotations.extend(new_anns)
+                if etype == "kakan":
+                    # 加杠 → 其他三家有「抢杠」荣和机会（Python 侧旧实现完全漏掉了这类决策点）
+                    kakan_anns = self._handle_post_kakan_reactions(
+                        event, events[i + 1:], state, game_id
+                    )
+                    kyoku_annotations.extend(kakan_anns)
 
             elif etype == "reach":
-                self._handle_riichi(event, state)
+                new_anns = self._handle_riichi(event, state, game_id)
+                kyoku_annotations.extend(new_anns)
 
             elif etype == "reach_accepted":
                 seat = event.get("actor", 0)
                 state.riichi_accepted[seat] = True
                 state.in_riichi[seat] = True
                 state.kyotaku += 1
+                # 立直棒：与 libriichi PlayerState.reach_accepted 一致，从分数中扣 1000
+                state.scores[seat] -= 1000
 
             elif etype == "dora":
                 tile = Tile.from_mjai(event["dora_marker"])
@@ -191,6 +210,8 @@ class MjaiSimulator:
             current_player  = dealer,
             progression     = [],
         )
+        new_state.self_first_turn = [True, True, True, True]
+        new_state.at_rinshan = [False, False, False, False]
         return new_state, []
 
     def _handle_tsumo(self, event: dict, state: GameState):
@@ -216,7 +237,14 @@ class MjaiSimulator:
     def _handle_dahai(
         self, event: dict, state: GameState, game_id: str
     ) -> list[Annotation]:
-        """打牌事件 → 生成打牌决策点标注"""
+        """打牌事件 → 生成打牌决策点标注
+
+        候选集与推理侧保持一致（见 `_build_turn_candidate_tokens`）：
+
+        - 通常回合：全手牌打牌 + 立直（若可）+ 自摸（若可）+ 暗杠/加杠（若可）+ 九种九牌
+        - 立直宣言后的那一打（frame B）：只能打「打出后仍听牌」的牌（keep_shanten_discards），
+          与 Rust 侧 `discard_candidates_aka()` 在 riichi_declared 状态下的合法集一致。
+        """
         seat      = event.get("actor", 0)
         tile_str  = event.get("pai", "1z")
         tile      = Tile.from_mjai(tile_str)
@@ -225,32 +253,33 @@ class MjaiSimulator:
         # ── 在移除手牌之前 生成标注 ──────────────────
         # 此时手牌 = 摸牌后的完整手牌（包含待打出的 tile）
         anns = []
-        is_riichi_discard = (
-            state.riichi_declared[seat]
-            and state.riichi_discard_idx[seat] == len(state.discards[seat])
-        )
+        cands = self._build_turn_candidate_tokens(state, seat)
+        chosen_token = self._discard_token(tile)
 
-        if is_riichi_discard:
-            # ── 立直宣言打牌：强制构建只含 RIICHI 的候选列表 ──────────────────
-            # _compute_discard_candidates / _build_candidate_tokens 依赖向听数：
-            # 若此时手牌恰好 shanten==-1（完成牌型），can_riichi=False 而 can_tsumo=True，
-            # 导致 RIICHI_TOKEN 不进入 cands，_find_action_idx fallback 到错误 token。
-            # 解决方案：立直宣言打牌时直接生成 [RIICHI_TOKEN] 候选，chosen 固定为 0。
-            cands  = [RIICHI_TOKEN]
-            chosen = 0
-            view   = state.player_view(seat)
-            ann    = self._make_annotation(game_id, seat, view, state, cands, chosen)
-            anns.append(ann)
+        if not cands:
+            # 理论上不会发生；保守跳过，避免生成非法标签
+            import logging
+            logging.getLogger(__name__).warning(
+                "dahai: empty candidate list seat=%d game=%s", seat, game_id
+            )
         else:
-            cans  = self._compute_discard_candidates(state, seat)
-            cands = self._build_candidate_tokens(cans, ActionType.DISCARD)
-            if cands:
-                chosen = self._find_action_idx(cands, Action(ActionType.DISCARD, tile=tile))
-                view   = state.player_view(seat)
-                ann    = self._make_annotation(game_id, seat, view, state, cands, chosen)
-                anns.append(ann)
+            if chosen_token not in cands:
+                # 数据异常（例如立直牌未保听）：保留全部候选并把标签退回 0，记录告警
+                import logging
+                logging.getLogger(__name__).warning(
+                    "dahai: chosen %s not in candidates seat=%d game=%s; fallback index 0",
+                    tile, seat, game_id,
+                )
+                chosen = 0
+            else:
+                chosen = cands.index(chosen_token)
+            view = state.player_view(seat)
+            anns.append(self._make_annotation(game_id, seat, view, state, cands, chosen))
 
         # ── 更新状态 ──────────────────────────────────
+        state.self_first_turn[seat] = False
+        state.forbidden_tiles[seat] = set()
+        state.at_rinshan[seat] = False
         _remove_tile(state.hands[seat], tile)
         state.discards[seat].append(tile)
         state.last_discard = tile
@@ -403,6 +432,37 @@ class MjaiSimulator:
                 state.furiten_junme[seat] = True
 
     def _update_state_naki(self, event: dict, state: GameState):
+        # 鸣牌后不再是「第一巡」，九种九牌不再可用
+        actor = event.get("actor", 0)
+        state.self_first_turn[actor] = False
+        etype = event.get("type")
+        if etype == "daiminkan":
+            # 大明杠后也是岭上摸牌（岭上开花役）
+            state.at_rinshan[actor] = True
+        if etype in ("chi", "pon"):
+            pai = Tile.from_mjai(event["pai"]).deaka().tile_id
+            counts = hand_to_counts(state.hands[actor])
+            forbidden: set[int] = set()
+            if etype == "pon":
+                if counts[pai] > 0:
+                    forbidden.add(pai)
+            else:
+                consumed = sorted(
+                    (Tile.from_mjai(t).deaka().tile_id for t in event.get("consumed", []))
+                )
+                if len(consumed) == 2:
+                    mn, mx = consumed[0], consumed[1]
+                    if counts[pai] > 0:
+                        forbidden.add(pai)
+                    if pai < mn:
+                        # 吃 4s + 56s：禁止打 7s
+                        if mx % 9 < 8 and counts[mx + 1] > 0:
+                            forbidden.add(mx + 1)
+                    elif pai > mx and mn % 9 != 0:
+                        # 吃 7s + 56s：禁止打 4s
+                        if counts[mn - 1] > 0:
+                            forbidden.add(mn - 1)
+            state.forbidden_tiles[actor] = forbidden
         """Update state for naki (chi/pon/daiminkan) - annotations are handled post-discard"""
         etype    = event["type"]
         actor    = event.get("actor", 0)
@@ -438,67 +498,102 @@ class MjaiSimulator:
         target = event.get("target", actor)
         anns = []
         if actor == target:
-            # Tsumo
-            cans = self._compute_discard_candidates(state, actor)
-            cands = self._build_candidate_tokens(cans, ActionType.DISCARD)  # TSUMO is one of the candidates here
-            if cands:
-                chosen = self._find_action_idx(cands, Action(ActionType.TSUMO, actor=actor))
+            # Tsumo：候选集 = 通常回合候选（含 TSUMO），标签 = TSUMO
+            cands = self._build_turn_candidate_tokens(state, actor)
+            if TSUMO_AGARI_TOKEN not in cands:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "hora(tsumo): TSUMO not in candidates seat=%d game=%s cands=%s",
+                    actor, game_id, cands,
+                )
+            elif cands:
+                chosen = cands.index(TSUMO_AGARI_TOKEN)
                 view = state.player_view(actor)
                 ann = self._make_annotation(game_id, actor, view, state, cands, chosen)
                 anns.append(ann)
         return anns
 
     def _handle_ryukyoku(self, event: dict, state: GameState, game_id: str) -> list[Annotation]:
-        """Ryukyoku generates an annotation if it's kyushu kyuhai (turn action)"""
+        """流局事件：如果其中一方是「九种九牌」宣言，则生成对应决策点标注。
+
+        天凤 raw mjai 的 ryuukyoku 事件通常**没有 reason 字段**；九种九牌的可靠
+        特征是 `tenpai_hands` 里某一家给出的是 **14 张**（宣言者完整的摸牌后手牌），
+        普通的流局听牌手牌是 13 张。
+        """
         anns = []
-        if event.get("reason") == "kyushukyuhai" or event.get("reason") == "九種九牌":
-            actor = event.get("actor", state.current_player)
-            cans = self._compute_discard_candidates(state, actor)
-            # Add ryukyoku candidate
-            from rinshan.constants import RYUKYOKU_TOKEN
-            cands = self._build_candidate_tokens(cans, ActionType.DISCARD)
-            cands.append(RYUKYOKU_TOKEN)
-            chosen = self._find_action_idx(cands, Action(ActionType.RYUKYOKU, actor=actor))
-            view = state.player_view(actor)
-            ann = self._make_annotation(game_id, actor, view, state, cands, chosen)
-            anns.append(ann)
+        kyushu_actor = None
+        tenpai_hands = event.get("tenpai_hands") or {}
+        for k, hand in tenpai_hands.items():
+            if isinstance(hand, list) and len(hand) == 14:
+                try:
+                    kyushu_actor = int(k)
+                except (TypeError, ValueError):
+                    kyushu_actor = None
+                break
+        if event.get("reason") in ("kyushukyuhai", "九種九牌"):
+            kyushu_actor = event.get("actor", state.current_player)
+        if kyushu_actor is not None:
+            actor = kyushu_actor
+            cands = self._build_turn_candidate_tokens(state, actor)
+            if RYUKYOKU_TOKEN not in cands:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "ryukyoku(kyushu): RYUKYOKU not in candidates seat=%d game=%s",
+                    actor, game_id,
+                )
+            elif cands:
+                chosen = cands.index(RYUKYOKU_TOKEN)
+                view = state.player_view(actor)
+                ann = self._make_annotation(game_id, actor, view, state, cands, chosen)
+                anns.append(ann)
         return anns
 
     def _handle_kan(self, event: dict, state: GameState, game_id: str) -> list[Annotation]:
-        """暗杠/加杠事件，在更新状态前生成决策点"""
+        """暗杠/加杠事件，在更新状态前生成决策点
+
+        候选集 = 通常回合候选（含暗杠/加杠 token），标签 = 该杠。
+        与推理侧一致：杠不是独立决策点，而是与打牌/立直/自摸并列的候选。
+        """
         etype    = event["type"]
         actor    = event.get("actor", 0)
         consumed = [Tile.from_mjai(t) for t in event.get("consumed", [])]
 
         anns: list[Annotation] = []
+        cands = self._build_turn_candidate_tokens(state, actor)
 
         if etype == "ankan":
-            # 暗杠候选：手里所有有4张的牌
-            cands = self._compute_ankan_candidates(state, actor)
-            if cands:
-                tile = consumed[0] if consumed else None
-                action = Action(ActionType.ANKAN, tile=tile, consumed=consumed, actor=actor)
-                chosen = self._find_action_idx(cands, action)
-                view   = state.player_view(actor)
-                anns.append(self._make_annotation(game_id, actor, view, state, cands, chosen))
+            tile  = consumed[0] if consumed else None
+            token = ANKAN_OFFSET + (tile.tile_id if tile else 0)
+        else:  # kakan
+            tile  = Tile.from_mjai(event["pai"])
+            token = KAKAN_OFFSET + tile.tile_id
 
+        if not cands:
+            import logging
+            logging.getLogger(__name__).warning(
+                "kan: empty candidate list seat=%d game=%s", actor, game_id
+            )
+        elif token not in cands:
+            import logging
+            logging.getLogger(__name__).warning(
+                "kan: token %d not in candidates seat=%d game=%s", token, actor, game_id
+            )
+        else:
+            chosen = cands.index(token)
+            view   = state.player_view(actor)
+            anns.append(self._make_annotation(game_id, actor, view, state, cands, chosen))
+
+        # ── 更新状态 ──────────────────────────────────
+        state.self_first_turn[actor] = False
+        state.at_rinshan[actor] = True   # 杠后自摸为岭上开花
+        if etype == "ankan":
             for t in consumed:
                 _remove_tile(state.hands[actor], t)
             state.melds[actor].append(("ankan", consumed))
             state.progression.append(PROG_ANKAN_BASE + actor * 34 + consumed[0].tile_id)
-
         else:  # kakan
-            # 加杠候选：副露里有碰，且手里还有同种牌
-            cands = self._compute_kakan_candidates(state, actor)
-            tile  = Tile.from_mjai(event["pai"])
-            if cands:
-                action = Action(ActionType.KAKAN, tile=tile, actor=actor)
-                chosen = self._find_action_idx(cands, action)
-                view   = state.player_view(actor)
-                anns.append(self._make_annotation(game_id, actor, view, state, cands, chosen))
-
             _remove_tile(state.hands[actor], tile)
-            # P3 同款 fix: 把 melds 里对应的 pon 升级为 kakan
+            # 把 melds 里对应的 pon 升级为 kakan
             for i, (mtype, tiles) in enumerate(state.melds[actor]):
                 if mtype == "pon" and tiles[0].tile_id == tile.tile_id:
                     state.melds[actor][i] = ("kakan", tiles + [tile])
@@ -507,12 +602,77 @@ class MjaiSimulator:
 
         return anns
 
-    def _handle_riichi(self, event: dict, state: GameState):
+    def _handle_post_kakan_reactions(
+        self,
+        kakan_event: dict,
+        next_events: list[dict],
+        state: GameState,
+        game_id: str,
+    ) -> list[Annotation]:
+        """加杠后生成其他三家的抢杠 / pass 决策点。
+
+        与 Rust `PlayerState` 的 chankan 判定一致：未振听且「手牌 + 加杠牌」和牌，
+        候选 = [RON, PASS]；否则不生成决策点。
+        """
+        kan_actor = kakan_event.get("actor", 0)
+        pai = Tile.from_mjai(kakan_event["pai"])
+        ron_seat = None
+        for ev in next_events:
+            etype = ev.get("type", "")
+            if etype == "hora":
+                actor = ev.get("actor", 0)
+                target = ev.get("target", actor)
+                if target == kan_actor and actor != kan_actor:
+                    ron_seat = actor
+            break  # chankan 窗口只到下一个事件
+
+        anns: list[Annotation] = []
+        for seat in range(4):
+            if seat == kan_actor:
+                continue
+            if state.is_furiten(seat):
+                continue
+            counts = hand_to_counts(state.hands[seat])
+            counts[pai.tile_id] += 1
+            if calc_shanten(counts, len(state.melds[seat])) != -1:
+                continue
+            cands = [RON_AGARI_TOKEN, PASS_TOKEN]
+            chosen = 0 if ron_seat == seat else 1
+            view = state.player_view(seat)
+            anns.append(self._make_annotation(game_id, seat, view, state, cands, chosen))
+        return anns
+
+    def _handle_riichi(self, event: dict, state: GameState, game_id: str) -> list[Annotation]:
+        """立直宣言事件 → 生成「宣言决策点」标注
+
+        关键点（旧实现把这里写成单候选，导致 BC 梯度恒为 0）：
+        - 标注必须在 `riichi_declared=True` 与 `PROG_RIICHI` 写入 **之前** 生成，
+          否则输入里会泄漏「我已经立直」的信息（推理时不存在该信息）；
+        - 候选集 = 通常回合候选（全手牌打牌 + RIICHI + 自摸 + 杠 + 九种九牌），
+          与推理侧 turn_action 的候选集一致，标签 = RIICHI；
+        - 真正的立直弃牌由随后的 dahai 事件生成第二帧（frame B），候选集为「打出后仍听牌」。
+        """
         seat = event.get("actor", 0)
+        anns: list[Annotation] = []
+
+        cands = self._build_turn_candidate_tokens(state, seat)
+        if RIICHI_TOKEN not in cands:
+            import logging
+            logging.getLogger(__name__).warning(
+                "reach: RIICHI not in candidates seat=%d game=%s cands=%s",
+                seat, game_id, cands,
+            )
+        else:
+            chosen = cands.index(RIICHI_TOKEN)
+            view   = state.player_view(seat)
+            anns.append(self._make_annotation(game_id, seat, view, state, cands, chosen))
+
+        # ── 更新状态（在标注之后）──────────────────────────────
         state.riichi_declared[seat] = True
         # 记录立直宣言时已有的弃牌数，下一张打出的牌就是立直牌
         state.riichi_discard_idx[seat] = len(state.discards[seat])
         state.progression.append(PROG_RIICHI_BASE + seat)
+        return anns
 
     def _handle_end_game(
         self,
@@ -520,30 +680,24 @@ class MjaiSimulator:
         state: GameState,
         all_anns: list[Annotation],
     ):
-        """
-        end_kyoku 事件（对局最终结算）：
-        用 final_scores 回填所有标注的 final_delta_score 和 final_rank。
-        天凤格式里 final_scores 是绝对分，需要与对局开始分数做差。
+        """对局最终结算：用累计后的真实终局分回填所有标注的 final_delta_score / final_rank。
+
+        兼容两种输入：
+        - 旧 raw（event 带 final_scores）：优先用 event["final_scores"]；
+        - 新 raw / 无 final_scores：用 simulator 逐局累加得到的 state.scores。
         """
         final_scores = event.get("final_scores")
         if not final_scores or len(final_scores) < 4:
+            final_scores = list(state.scores)
+        if len(final_scores) < 4:
             return
 
-        # 计算最终排名
         final_ranks = _scores_to_ranks(final_scores)
-
-        # 回填所有标注（game 内按 player_id 定位起始分数）
-        # 注意：起始分数在 start_game 时都是 25000，用 final_scores - start_scores
-        # 由于 start_scores 已经在每局开始时记录，这里只需要知道初始分
-        # 简化处理：final_delta = final_scores[seat] - state.scores[seat]（当前分）
-        # 但 state.scores 已经是最后一局结束后的分数，和 final_scores 相同
-        # 所以直接用 final_scores 算排名，然后找出每个玩家的最终分变化
-        # （初始分默认 25000，end_game 时已经历过多局累加）
         for ann in all_anns:
             seat = ann.player_id
             ann.final_rank = final_ranks[seat]
             # final_delta_score：终局分 - 初始分（25000）
-            ann.final_delta_score = final_scores[seat] - 25000
+            ann.final_delta_score = int(final_scores[seat]) - 25000
 
     def _handle_end_kyoku(
         self,
@@ -555,16 +709,18 @@ class MjaiSimulator:
         """局结束：回填结果标注"""
         etype = event["type"]
 
-        # 解析得分变化
-        deltas = event.get("deltas", [0]*4)
-        # 解析最终排名
-        new_scores = [state.scores[i] + deltas[i] for i in range(4)]
+        # 天凤 sc 的 delta 单位是 100 点；这里统一换算成实际点数。
+        # 注意：raw 事件里的绝对 `scores` 字段在旧版解析器里可能已被错算
+        # （100 点 delta 直接加到点数量分），因此以 deltas*100 累计为准。
+        deltas_100 = event.get("deltas", [0] * 4)
+        deltas_pts = [int(d) * 100 for d in deltas_100]
+        new_scores = [state.scores[i] + deltas_pts[i] for i in range(4)]
         ranks = _scores_to_ranks(new_scores)
 
-        # 回填每条标注的 round_delta_score、final_rank
+        # 回填每条标注的 round_delta_score（实际点数）；final_rank 在 end_game 统一覆盖
         for ann in kyoku_anns:
             seat = ann.player_id
-            ann.round_delta_score = deltas[seat]
+            ann.round_delta_score = deltas_pts[seat]
             ann.final_rank        = ranks[seat]
 
         all_anns.extend(kyoku_anns)
@@ -575,8 +731,6 @@ class MjaiSimulator:
         # B9 fix: 只有和了才清空供托，流局时供托保留到下一局
         if etype == "hora" and event.get("deltas"):
             state.kyotaku = 0
-        # 流局时供托棒数 +1（立直棒仍保留，下局继续累积）
-        # 注意：kyotaku 由 reach_accepted 事件维护，这里不需要额外处理
 
     # ─────────────────────────────────────────
     # 辅助方法
@@ -638,14 +792,24 @@ class MjaiSimulator:
 
         # 立直中：只能荣和，不能吃/碰/杠
         if state.in_riichi[seat]:
-            if not state.is_furiten(seat):
-                test_counts = list(counts)
-                test_counts[pai.tile_id] += 1
-                sht = calc_shanten(test_counts, len(state.melds[seat]))
-                if sht == -1:
-                    tokens.append(RON_AGARI_TOKEN)
+            if self._can_ron(state, seat, pai):
+                tokens.append(RON_AGARI_TOKEN)
             if not tokens:
                 return []  # 立直中不能荣和，不生成决策点
+            tokens.append(PASS_TOKEN)
+            return tokens
+
+        # 候选顺序与推理侧 `_LRStateTracker.build_candidates` 保持一致：
+        #   RON → PON → CHI(form2/form1/form0) → DAIMINKAN → PASS
+        # ── 荣和（需要役，与引擎 can_ron_agari 一致）──────
+        if self._can_ron(state, seat, pai):
+            tokens.append(RON_AGARI_TOKEN)
+
+        # ── 牌山耗尽后的弃牌：只能荣和（河底捞鱼），不能吃/碰/杠 ──
+        # 注意：荣和 token 已在上面统一加入，这里不要再 append 一次。
+        if state.tiles_left == 0:
+            if not tokens:
+                return []
             tokens.append(PASS_TOKEN)
             return tokens
 
@@ -653,35 +817,25 @@ class MjaiSimulator:
         if counts[pai.tile_id] >= 2:
             tokens.append(PON_OFFSET + pai.tile_id)
 
-        # ── 大明杠（手里有3张）───────────────────────
-        if counts[pai.tile_id] >= 3:
-            tokens.append(DAIMINKAN_OFFSET + pai.tile_id)
-
         # ── 吃（仅上家，且不是字牌）─────────────────
         is_upper = (target == (seat - 1) % 4)
         if is_upper and not pai.is_honor:
             suit  = pai.tile_id // 9
             num   = pai.tile_id % 9  # 0-based
 
-            # form 0: 吃对象是搭子最高张 → 手里需要 num-2, num-1 (0-based)
-            if num >= 2 and counts[suit*9 + num - 2] > 0 and counts[suit*9 + num - 1] > 0:
-                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num - 1, 0))  # low=num-1 (1-based)
-
-            # form 1: 吃对象是搭子中间张 → 手里需要 num-1, num+1
-            if num >= 1 and num <= 7 and counts[suit*9 + num - 1] > 0 and counts[suit*9 + num + 1] > 0:
-                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num, 1))      # low=num (1-based)
-
-            # form 2: 吃对象是搭子最低张 → 手里需要 num+1, num+2
+            # can_chi_low：吃对象是最低张 → consumed=[num+1,num+2] → form=2, low=num(1-based)
             if num <= 6 and counts[suit*9 + num + 1] > 0 and counts[suit*9 + num + 2] > 0:
-                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num + 1, 2))  # low=num+1 (1-based)
+                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num + 1, 2))
+            # can_chi_mid：吃对象是中间张 → consumed=[num-1,num+1] → form=1
+            if num >= 1 and num <= 7 and counts[suit*9 + num - 1] > 0 and counts[suit*9 + num + 1] > 0:
+                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num, 1))
+            # can_chi_high：吃对象是最高张 → consumed=[num-2,num-1] → form=0, low=num-1(1-based)
+            if num >= 2 and counts[suit*9 + num - 2] > 0 and counts[suit*9 + num - 1] > 0:
+                tokens.append(CHI_OFFSET + chi_type_to_idx(suit, num - 1, 0))
 
-        # ── 荣和 ──────────────────────────────────────
-        if not state.is_furiten(seat):
-            test_counts = list(counts)
-            test_counts[pai.tile_id] += 1
-            sht = calc_shanten(test_counts, len(state.melds[seat]))
-            if sht == -1:
-                tokens.append(RON_AGARI_TOKEN)
+        # ── 大明杠（手里有3张）───────────────────────
+        if counts[pai.tile_id] >= 3:
+            tokens.append(DAIMINKAN_OFFSET + pai.tile_id)
 
         if not tokens:
             return []  # 没有任何鸣牌机会，不生成决策点
@@ -689,63 +843,304 @@ class MjaiSimulator:
         tokens.append(PASS_TOKEN)
         return tokens
 
+    # ─────────────────────────────────────────
+    # 决策点候选构造（训练侧，必须与推理侧一致）
+    # 推理侧参考：libriichi_agent._LRStateTracker.build_candidates →
+    #   discards(plain asc, aka asc) → RIICHI → TSUMO → ANKAN → KAKAN → RYUKYOKU
+    # ─────────────────────────────────────────
+
+    _AKA_TOKEN_BY_TILE = {4: 34, 13: 35, 22: 36}
+
+    def _discard_token(self, tile: Tile) -> int:
+        """Tile → 打牌 token（赤牌映射到 71/72/73）"""
+        if tile.is_aka and tile.tile_id in self._AKA_TOKEN_BY_TILE:
+            return DISCARD_OFFSET + self._AKA_TOKEN_BY_TILE[tile.tile_id]
+        return DISCARD_OFFSET + tile.tile_id
+
+    def _legal_discard_tokens(self, state: GameState, seat: int) -> list[int]:
+        """手牌里所有可打出的牌（含赤宝牌身份），顺序与推理侧 valid_discards 一致：
+        普通牌 token 升序，随后赤宝牌 token（71/72/73）升序。
+
+        吃/碰后的一手要排除「喰い替え」禁止牌（与 libriichi forbidden_tiles 一致）。
+        """
+        forbidden = state.forbidden_tiles[seat]
+        plain: set[int] = set()
+        aka:   set[int] = set()
+        for t in state.hands[seat]:
+            if t.tile_id in forbidden:
+                continue
+            if t.is_aka:
+                aka.add(t.tile_id)
+            else:
+                plain.add(t.tile_id)
+        tokens = [DISCARD_OFFSET + tid for tid in sorted(plain)]
+        for tid in sorted(aka):
+            aka_idx = self._AKA_TOKEN_BY_TILE.get(tid)
+            if aka_idx is not None:
+                tokens.append(DISCARD_OFFSET + aka_idx)
+        return tokens
+
+    def _tenpai_preserving_discard_tokens(
+        self, state: GameState, seat: int
+    ) -> list[int]:
+        """打出后仍听牌（shanten==0）的弃牌 token 列表（升序）。
+
+        用于：
+        - 立直宣言后的强制弃牌帧（frame B）；
+        - can_riichi 判定（存在一张打牌后听牌的牌即可宣言）。
+        """
+        counts = hand_to_counts(state.hands[seat])
+        meld_count = len(state.melds[seat])
+        tokens: list[int] = []
+        seen: set[tuple[int, bool]] = set()
+        forbidden = state.forbidden_tiles[seat]
+        for tile in state.hands[seat]:
+            if tile.tile_id in forbidden:
+                continue
+            key = (tile.tile_id, tile.is_aka)
+            if key in seen:
+                continue
+            seen.add(key)
+            counts[tile.tile_id] -= 1
+            if calc_shanten(counts, meld_count) == 0:
+                tokens.append(self._discard_token(tile))
+            counts[tile.tile_id] += 1
+        return sorted(set(tokens))
+
+    def _can_riichi(self, state: GameState, seat: int) -> bool:
+        """立直宣言合法性（与天凤/libriichi 规则对齐）。"""
+        if state.riichi_declared[seat] or state.in_riichi[seat]:
+            return False
+        # 门清：暗杠不破坏门清；吃/碰/大明杠/加杠都算副露
+        if any(mtype != "ankan" for mtype, _tiles in state.melds[seat]):
+            return False
+        if state.scores[seat] < 1000:           # 点数 >= 1000
+            return False
+        if state.tiles_left < 4:                # 牌山 >= 4 张
+            return False
+        # 注意：振听不影响立直宣言（天凤/libriichi 规则允许振听立直，只是不能荣和），
+        # 因此这里不能检查 is_furiten，否则会与推理侧 can_riichi 不一致。
+        # 注意：libriichi 的 PlayerState.shanten 做了 .max(0)，和牌手在引擎里
+        # 也被视为 shanten 0，can_riichi 仍可能为 True（引擎权威行为）。训练侧
+        # 必须镜像该行为，否则出现「推理有 RIICHI 候选、训练没有」的错位。
+        # 存在一张打牌后仍听牌的牌（覆盖 shanten 0/1 两种情况）
+        return len(self._tenpai_preserving_discard_tokens(state, seat)) > 0
+
+    def _can_tsumo_agari(self, state: GameState, seat: int) -> bool:
+        """自摸和牌合法性（需要役）。"""
+        counts = hand_to_counts(state.hands[seat])
+        meld_count = len(state.melds[seat])
+        if calc_shanten(counts, meld_count) != -1:
+            return False
+        win_tile = state.last_draw
+        if win_tile is None:
+            return False
+        # 与 libriichi tsumo 的快捷条件一致：门清自摸 / 立直 / 海底 / 岭上 /
+        # 天和·地和 本身即构成役，不需要再做役种判定（否则会漏掉这些和牌）。
+        menzen = all(mtype == "ankan" for mtype, _ in state.melds[seat])
+        no_calls = not any(state.melds[s] for s in range(4))
+        if (
+            menzen
+            or state.in_riichi[seat]
+            or state.riichi_accepted[seat]
+            or state.tiles_left == 0
+            or state.at_rinshan[seat]
+            or (state.self_first_turn[seat] and no_calls)
+        ):
+            return True
+        hand = list(state.hands[seat])
+        # 从手牌去掉和牌张（优先赤身份）
+        removed = False
+        for i in range(len(hand) - 1, -1, -1):
+            if hand[i].tile_id == win_tile.tile_id and hand[i].is_aka == win_tile.is_aka:
+                hand.pop(i)
+                removed = True
+                break
+        if not removed:
+            for i in range(len(hand) - 1, -1, -1):
+                if hand[i].tile_id == win_tile.tile_id:
+                    hand.pop(i)
+                    break
+        try:
+            from rinshan.engine.hora_calc import has_yaku
+            return bool(has_yaku(
+                hand=hand,
+                win_tile=win_tile,
+                melds=list(state.melds[seat]),
+                is_tsumo=True,
+                is_riichi=bool(state.in_riichi[seat] or state.riichi_accepted[seat]),
+                player_wind=(seat - state.dealer) % 4,
+                round_wind=state.round_wind,
+            ))
+        except Exception:
+            return True
+
+    def _can_ron(self, state: GameState, seat: int, pai: Tile) -> bool:
+        """荣和合法性（振听 + 和牌形 + 役），与 libriichi can_ron_agari 对齐。"""
+        if state.is_furiten(seat):
+            if os.environ.get("RINSHAN_DEBUG_RON") and pai.tile_id == 14:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "can_ron=False(furiten): seat=%d win=%s furiten=%s junme=%s riichi=%s hand=%s",
+                    seat, pai, state.furiten[seat], state.furiten_junme[seat],
+                    state.furiten_riichi[seat], [str(t) for t in state.hands[seat]],
+                )
+            return False
+        counts = hand_to_counts(state.hands[seat])
+        counts[pai.tile_id] += 1
+        if calc_shanten(counts, len(state.melds[seat])) != -1:
+            return False
+        # 立直（含一发）与河底捞鱼本身即役，与 libriichi dahai 的快捷条件一致
+        if state.in_riichi[seat] or state.riichi_accepted[seat] or state.tiles_left == 0:
+            return True
+        try:
+            from rinshan.engine.hora_calc import has_yaku
+            res = bool(has_yaku(
+                hand=list(state.hands[seat]),
+                win_tile=pai,
+                melds=list(state.melds[seat]),
+                is_tsumo=False,
+                is_riichi=bool(state.in_riichi[seat] or state.riichi_accepted[seat]),
+                player_wind=(seat - state.dealer) % 4,
+                round_wind=state.round_wind,
+            ))
+            if not res and os.environ.get("RINSHAN_DEBUG_RON"):
+                import logging
+                logging.getLogger(__name__).warning(
+                    "can_ron=False(no yaku): seat=%d win=%s hand=%s melds=%s",
+                    seat, pai, [str(t) for t in state.hands[seat]],
+                    [[str(x) for x in tiles] for _, tiles in state.melds[seat]],
+                )
+            return res
+        except Exception:
+            return True
+
+    def _kans_on_board(self, state: GameState) -> int:
+        return sum(
+            1
+            for s in range(4)
+            for mtype, _tiles in state.melds[s]
+            if mtype in ("ankan", "kakan", "daiminkan")
+        )
+
+    def _ankan_tokens(self, state: GameState, seat: int) -> list[int]:
+        """暗杠候选 token（不含 PASS）。立直宣言后不能杠（与 Rust reach() 清 can_ankan 对齐）。"""
+        # 立直宣言后、尚未 accepted 的那一打不能杠（Rust reach() 清 can_ankan）；
+        # 已 accepted 的立直仍可暗杠（要求不改变待张，走下面的 in_riichi 分支）。
+        if state.riichi_declared[seat] and not state.in_riichi[seat]:
+            return []
+        if state.last_draw is None:
+            return []
+        if state.tiles_left == 0 or self._kans_on_board(state) >= 4:
+            return []
+        counts = hand_to_counts(state.hands[seat])
+        tokens: list[int] = []
+        if state.in_riichi[seat]:
+            # 立直中暗杠要求不改变待张（Tenhou 规则）；这里只允许刚摸到的牌四张同型
+            if state.last_draw is not None and counts[state.last_draw.tile_id] == 4:
+                tokens.append(ANKAN_OFFSET + state.last_draw.tile_id)
+            return tokens
+        for tid, c in enumerate(counts):
+            if c >= 4:
+                tokens.append(ANKAN_OFFSET + tid)
+        return tokens
+
+    def _kakan_tokens(self, state: GameState, seat: int) -> list[int]:
+        """加杠候选 token（不含 PASS）。
+
+        立直宣言后（declared，含尚未 accepted 的那一打）不能杠：libriichi 在
+        `reach()` 里会清掉 can_ankan/can_kakan，训练侧必须一致。
+        """
+        if state.riichi_declared[seat] or state.in_riichi[seat] or state.tiles_left == 0:
+            return []
+        # 只有自己摸牌后的回合才能加杠；吃/碰后的那一打不能杠（与 libriichi 对齐）
+        if state.last_draw is None:
+            return []
+        if self._kans_on_board(state) >= 4:
+            return []
+        ponned = {tiles[0].tile_id for mtype, tiles in state.melds[seat] if mtype == "pon"}
+        counts = hand_to_counts(state.hands[seat])
+        return [KAKAN_OFFSET + tid for tid in sorted(ponned) if counts[tid] >= 1]
+
+    def _can_kyushu_kyuhai(self, state: GameState, seat: int) -> bool:
+        """九种九牌：自家本局第一巡（第一自摸）时，幺九牌种类 >= 9。
+
+        规则：自家本局第一巡（第一自摸）且**全场还没有任何鸣牌/杠**（别人的打牌不影响），
+        幺九牌种类 >= 9。旧实现要求「全场无打牌」过于严格，后来又漏掉「别人鸣牌后
+        不能九种九牌」——Rust 在任意玩家鸣牌时清 can_w_riichi，这里必须对齐。
+        """
+        if len(state.hands[seat]) != 14:
+            return False
+        if not state.self_first_turn[seat]:
+            return False
+        if any(state.melds[s] for s in range(4)):
+            return False
+        yaochu = set([0, 8, 9, 17, 18, 26] + list(range(27, 34)))
+        kinds = {t.tile_id for t in state.hands[seat] if t.tile_id in yaochu}
+        return len(kinds) >= 9
+
+    def _build_turn_candidate_tokens(self, state: GameState, seat: int) -> list[int]:
+        """构造「自家回合动作」的候选 token 列表（与推理侧一致）。
+
+        顺序：打牌（普通升序 + 赤牌）/ 立直 / 自摸 / 暗杠 / 加杠 / 九种九牌。
+        - 已立直（accepted）：只能打刚摸到的那张（+自摸/暗杠）；
+        - 立直宣言后的那一打（declared 未 accepted）：只能打保听的牌。
+        """
+        tokens: list[int] = []
+        accepted = state.in_riichi[seat]
+        declared = state.riichi_declared[seat] and not accepted
+
+        if accepted:
+            if state.last_draw is not None:
+                tokens.append(self._discard_token(state.last_draw))
+        elif declared:
+            tokens.extend(self._tenpai_preserving_discard_tokens(state, seat))
+        else:
+            tokens.extend(self._legal_discard_tokens(state, seat))
+            if self._can_riichi(state, seat):
+                tokens.append(RIICHI_TOKEN)
+
+        if self._can_tsumo_agari(state, seat):
+            tokens.append(TSUMO_AGARI_TOKEN)
+
+        tokens.extend(self._ankan_tokens(state, seat))
+        tokens.extend(self._kakan_tokens(state, seat))
+
+        if self._can_kyushu_kyuhai(state, seat):
+            tokens.append(RYUKYOKU_TOKEN)
+
+        # 去重保序（理论上不会重复，防御性处理）
+        seen: set[int] = set()
+        result: list[int] = []
+        for tok in tokens:
+            if tok not in seen:
+                seen.add(tok)
+                result.append(tok)
+        return result
+
     def _compute_discard_candidates(
         self, state: GameState, seat: int
     ) -> ActionCandidate:
-        cans = ActionCandidate(can_discard=True)
-        counts = hand_to_counts(state.hands[seat])
-        meld_count = len(state.melds[seat])
-        shanten = calc_shanten(counts, meld_count)
-
-        # ── 立直中只能摸切或和了，不能打其他牌 ─────────────────────
+        """（兼容旧接口）回合动作候选摘要，候选 token 请用 _build_turn_candidate_tokens。"""
+        cands = ActionCandidate()
         if state.in_riichi[seat]:
-            # 候选动作只有：摸切（不入 candidates，在 _build_candidate_tokens 里单独处理）
-            # 和/自摸 (shanten==-1)
-            cans.discard_candidates = []  # 立直中不开放常规弃牌候选
-            cans.can_riichi = False       # 已立直，不再重复宣言
-            if shanten == -1:
-                cans.can_tsumo = True
-            return cans
-
-        # 收集所有的合法打牌 tile_id（包括赤宝牌映射到的 34, 35, 36）
-        cands_set = set()
-        for tile in state.hands[seat]:
-            if tile.is_aka:
-                aka_idx = {4: 34, 13: 35, 22: 36}.get(tile.tile_id)
-                if aka_idx is not None:
-                    cands_set.add(aka_idx)
-                else:
-                    cands_set.add(tile.tile_id)
-            else:
-                cands_set.add(tile.tile_id)
-
-        cans.discard_candidates = list(cands_set)
-        # can_riichi: tenpai(shanten==0) + 门清（无副露）+ 未立直
-        if shanten == 0 and len(state.melds[seat]) == 0:
-            cans.can_riichi = not state.in_riichi[seat]
-        if shanten == -1:
-            cans.can_tsumo = True
-        return cans
-
-    def _build_candidate_tokens(
-        self, cans: ActionCandidate, primary: ActionType
-    ) -> list[int]:
-        from rinshan.constants import (
-            DISCARD_OFFSET, RIICHI_TOKEN, TSUMO_AGARI_TOKEN,
-            RON_AGARI_TOKEN, PASS_TOKEN, MAX_CANDIDATES_LEN,
-        )
-        tokens = []
-        if cans.can_discard:
-            for tid in sorted(cans.discard_candidates):
-                tokens.append(DISCARD_OFFSET + tid)
-        if cans.can_riichi:   tokens.append(RIICHI_TOKEN)
-        if cans.can_tsumo:    tokens.append(TSUMO_AGARI_TOKEN)
-        if cans.can_ron:      tokens.append(RON_AGARI_TOKEN)
-        if cans.can_pass:     tokens.append(PASS_TOKEN)
-        # 立直中 discard_candidates 为空，只有 tsumo（和了）或 PASS（摸切）
-        if not tokens:
-            tokens.append(PASS_TOKEN)
-        return tokens[:MAX_CANDIDATES_LEN]
+            if state.last_draw is not None:
+                cands.discard_candidates = [state.last_draw.tile_id]
+        elif state.riichi_declared[seat]:
+            cands.discard_candidates = [
+                t - DISCARD_OFFSET
+                for t in self._tenpai_preserving_discard_tokens(state, seat)
+                if t < DISCARD_OFFSET + 34
+            ]
+        else:
+            cands.discard_candidates = sorted({t.tile_id for t in state.hands[seat]})
+        cands.can_discard = bool(cands.discard_candidates)
+        cands.can_riichi = self._can_riichi(state, seat)
+        cands.can_tsumo = self._can_tsumo_agari(state, seat)
+        cands.can_ankan = bool(self._ankan_tokens(state, seat))
+        cands.can_kakan = bool(self._kakan_tokens(state, seat))
+        cands.can_ryukyoku = self._can_kyushu_kyuhai(state, seat)
+        return cands
 
     def _find_action_idx(self, cands: list[int], action: Action) -> int:
         token = encode_action(action)
@@ -773,25 +1168,26 @@ class MjaiSimulator:
         sht = calc_shanten(counts, meld_count)
 
         # ── 对手待张计算 ────────────────────────────────────────────
+        # 一次计算后同时供 deal_in_risk / opp_tenpai / aux 使用，避免重复枚举。
         opp_wait_tiles = self._calc_opp_wait_tiles(state, seat)
-        opp_tenpai = [
-            int(state.in_riichi[(seat + i + 1) % 4]) for i in range(3)
-        ]
-        # 默听/副露听：用 shanten 判断是否真正处于听牌等待
+        opp_tenpai = [0, 0, 0]
         for i in range(3):
             opp_abs = (seat + i + 1) % 4
-            if not state.in_riichi[opp_abs]:
-                opp_hand = state.hands[opp_abs]
-                if opp_hand:
-                    c = hand_to_counts(opp_hand)
-                    mc = len(state.melds[opp_abs])
-                    if sum(c) == 13 and calc_shanten(c, mc) == 0:
-                        opp_tenpai[i] = 1
+            opp_hand = state.hands[opp_abs]
+            if not opp_hand:
+                continue
+            if state.in_riichi[opp_abs]:
+                opp_tenpai[i] = 1
+                continue
+            c = hand_to_counts(opp_hand)
+            mc = len(state.melds[opp_abs])
+            if sum(c) == 13 and calc_shanten(c, mc) == 0:
+                opp_tenpai[i] = 1
 
         aux = AuxTargets(
             shanten        = sht,
             tenpai_prob    = float(sht <= 0),
-            deal_in_risk   = self._calc_deal_in_risk(state, seat),
+            deal_in_risk   = self._calc_deal_in_risk(state, seat, opp_wait_tiles),
             opp_tenpai     = opp_tenpai,
             opp_wait_tiles = opp_wait_tiles,
         )
@@ -847,12 +1243,14 @@ class MjaiSimulator:
 
     def _calc_opp_wait_tiles(
         self, state: GameState, seat: int
-    ) -> list[list[int]] | None:
+    ) -> list[list[int]]:
         """
-        计算三个对手各自的待张 tile_id 列表。
-        只对「当前处于 tenpai（shanten==0, 13张）」或「已立直」的对手计算；
-        其他情况该对手的列表为空 []。
-        返回 [opp0_waits, opp1_waits, opp2_waits]（旋转后 opp0=(seat+1)%4）。
+        计算三个对手各自的待张 tile_id 列表（旋转后 opp0=(seat+1)%4）。
+
+        - 已立直 / 13 张且听牌：枚举 34 种加牌（带 LRU 缓存）；
+        - 14 张（刚摸牌）：取所有打法后的待张并集（保守估计）；
+        - 其他：空列表；
+        - 振听对手：空列表（无法荣和）。
         """
         result: list[list[int]] = []
         for i in range(3):
@@ -867,27 +1265,10 @@ class MjaiSimulator:
             n_tiles = sum(counts)
 
             if state.in_riichi[opp]:
-                # 立直：手牌固定，直接枚举待张
-                waits = []
-                for t in range(34):
-                    counts[t] += 1
-                    if calc_shanten(counts, mc) == -1:
-                        waits.append(t)
-                    counts[t] -= 1
-                result.append(waits)
-
+                result.append(list(_waits_of_hand(counts, mc)))
             elif n_tiles == 13 and calc_shanten(counts, mc) == 0:
-                # 默听/副露听：13 张且 shanten==0
-                waits = []
-                for t in range(34):
-                    counts[t] += 1
-                    if calc_shanten(counts, mc) == -1:
-                        waits.append(t)
-                    counts[t] -= 1
-                result.append(waits)
-
+                result.append(list(_waits_of_hand(counts, mc)))
             elif n_tiles == 14:
-                # 刚摸牌，取所有打法的待张并集（保守估计）
                 waits_set: set[int] = set()
                 for discard_t in range(34):
                     if counts[discard_t] == 0:
@@ -901,125 +1282,35 @@ class MjaiSimulator:
                             counts[w] -= 1
                     counts[discard_t] += 1
                 result.append(sorted(waits_set))
-
             else:
                 result.append([])
 
         return result
 
-    def _calc_deal_in_risk(self, state: GameState, seat: int) -> list[float]:
+    def _calc_deal_in_risk(
+        self,
+        state: GameState,
+        seat: int,
+        opp_waits: list[list[int]] | None = None,
+    ) -> list[float]:
         """
         计算自家打出每张牌被荣和的风险度（Label B：对手待张集合）。
 
         risk[tile_id] = 听牌且未振听的对手中，tile 是其待张的对手数 / 3
         值域 = {0.0, 0.33, 0.67, 1.0}
 
-        复盘牌谱四家手牌全程可见，精确计算作为训练标签；
-        推理时模型仅凭公开信息预测此值，"?" guard 保留兼容性。
+        `opp_waits` 由 `_calc_opp_wait_tiles` 一次算出后复用，避免重复枚举
+        （旧实现这里会把每个对手的待张重新算一遍，是标注热点之一）。
         """
-        from rinshan.tile import hand_to_counts
-        from rinshan.algo.shanten import calc_shanten
-
-        # 对手人数（固定 3 家）
-        N_OPP = 3
-        # 累积每张牌的危险对手数
+        if opp_waits is None:
+            opp_waits = self._calc_opp_wait_tiles(state, seat)
         danger_count = [0] * 34
-
-        for opp in range(4):
-            if opp == seat:
-                continue
-
-            opp_hand = state.hands[opp]
-            if not opp_hand:
-                continue
-
-            # 对手已振听，无法荣和任何牌
-            if state.is_furiten(opp):
-                continue
-
-            # 对手已立直：手牌固定，直接枚举待张，跳过 n_tiles 分支判断
-            if state.in_riichi[opp]:
-                counts = hand_to_counts(opp_hand)
-                mc = len(state.melds[opp])
-                for tile_id in range(34):
-                    counts[tile_id] += 1
-                    if calc_shanten(counts, mc) == -1:
-                        danger_count[tile_id] += 1
-                    counts[tile_id] -= 1
-                continue
-
-            meld_count = len(state.melds[opp])
-            counts = hand_to_counts(opp_hand)
-
-            # 对手当前必须处于听牌状态（shanten == 0）
-            # 注意：shanten 是基于「打出一张后」的 13 张手牌计算的
-            # 自对弈中摸牌后手牌是 14 张，shanten=0 表示打出某张后可听牌
-            # 但此处状态是决策前的完整手牌，已经是摸牌后的状态
-            # 用 shanten(手牌当前张数) 判断：
-            #   13张 shanten==0 → 已经听牌（等待荣和）
-            #   14张 shanten==0 → 打出一张后听牌（还没选择打哪张）
-            # 我们只关心「已经听牌」的对手，即 13 张时 shanten==0
-            # 对手手牌张数 = 13（未摸牌）才真正「在等待荣和」
-            n_tiles = sum(counts)
-            if n_tiles == 14:
-                # 对手刚摸牌（轮到对手打牌），还没确定打哪张
-                # 保守处理：假设对手会打出最优牌，枚举打出每张后是否听牌
-                # 简化：只要有一种打法能听牌，就认为对手「可能」在听牌
-                # 这是高估，但 Stage 4 早期用 Oracle 精确值，宁高估不低估
-                opponent_is_tenpai = False
-                for t_id in range(34):
-                    if counts[t_id] == 0:
-                        continue
-                    counts[t_id] -= 1
-                    if calc_shanten(counts, meld_count) == 0:
-                        opponent_is_tenpai = True
-                        counts[t_id] += 1
-                        break
-                    counts[t_id] += 1
-                if not opponent_is_tenpai:
-                    continue
-                # 重新计算 counts 用于待张枚举（用原始 14 张）
-                counts = hand_to_counts(opp_hand)
-                # 枚举对手打出每张后的待张（取所有打法的待张并集）
-                waits = set()
-                for t_id in range(34):
-                    if counts[t_id] == 0:
-                        continue
-                    counts[t_id] -= 1
-                    if calc_shanten(counts, meld_count) == 0:
-                        # 这种打法下对手处于听牌，枚举其待张
-                        for w in range(34):
-                            counts[w] += 1
-                            if calc_shanten(counts, meld_count) == -1:
-                                waits.add(w)
-                            counts[w] -= 1
-                    counts[t_id] += 1
-                for w in waits:
+        for waits in opp_waits:
+            for w in waits:
+                if 0 <= w < 34:
                     danger_count[w] += 1
+        return [d / 3.0 for d in danger_count]
 
-            elif n_tiles == 13:
-                # 对手已处于听牌等待状态（shanten==0 表示等待某张和了）
-                if calc_shanten(counts, meld_count) != 0:
-                    continue
-                # 枚举 34 种牌，哪些是对手的待张
-                for tile_id in range(34):
-                    counts[tile_id] += 1
-                    if calc_shanten(counts, meld_count) == -1:
-                        danger_count[tile_id] += 1
-                    counts[tile_id] -= 1
-
-            # 其他张数（副露后手牌减少）同样处理
-            else:
-                if calc_shanten(counts, meld_count) != 0:
-                    continue
-                for tile_id in range(34):
-                    counts[tile_id] += 1
-                    if calc_shanten(counts, meld_count) == -1:
-                        danger_count[tile_id] += 1
-                    counts[tile_id] -= 1
-
-        # 归一化：危险对手数 / 3 → [0.0, 0.33, 0.67, 1.0]
-        return [danger_count[t] / N_OPP for t in range(34)]
 
 
 # ─────────────────────────────────────────────

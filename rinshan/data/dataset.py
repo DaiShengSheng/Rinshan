@@ -91,6 +91,86 @@ def _json_to_annotation(d: dict) -> Annotation:
 
 
 # ─────────────────────────────────────────────
+# Stage 3 transition 辅助
+# ─────────────────────────────────────────────
+
+# 轨迹最后一条样本的 dummy next state 必须“完全空白”：done 样本的 Bellman
+# target 只会用 reward，next state 不参与计算。这里显式构造并断言，避免
+# 末条样本缺少 next_* 字段或在 collate 时越界。
+_DUMMY_NEXT_KEYS = (
+    "next_tokens",
+    "next_candidate_mask",
+    "next_pad_mask",
+    "next_belief_tokens",
+    "next_belief_pad_mask",
+    "next_reward_game",
+    "next_reward_hand",
+)
+
+
+def _finalize_done(encoded: dict) -> dict:
+    """把轨迹最后一条样本标记为 done，并补一个全零 dummy next state。"""
+    encoded["next_tokens"]           = torch.zeros_like(encoded["tokens"])
+    encoded["next_candidate_mask"]   = torch.zeros_like(encoded["candidate_mask"])
+    encoded["next_pad_mask"]         = torch.ones_like(encoded["pad_mask"])
+    encoded["next_belief_tokens"]    = torch.zeros_like(encoded["belief_tokens"])
+    encoded["next_belief_pad_mask"]  = torch.ones_like(encoded["belief_pad_mask"])
+    encoded["next_reward_game"]      = torch.zeros_like(encoded["reward_game"])
+    encoded["next_reward_hand"]      = torch.zeros_like(encoded["reward_hand"])
+    encoded["done"]                  = torch.tensor(True, dtype=torch.bool)
+    # done 样本的 target 只由 reward 构成（reward 口径与配对的非 done 样本一致）
+    encoded["reward"] = encoded["reward_game"] + encoded["reward_hand"]
+    _assert_transition(encoded)
+    return encoded
+
+
+def _assert_transition(encoded: dict) -> None:
+    """Stage3 样本接口断言：next-state 形状合法、reward 口径一致、done 语义正确。"""
+    if "done" not in encoded:
+        raise AssertionError("Stage3 样本缺少 'done' 字段（轨迹未正确配对 next state）")
+    for key in _DUMMY_NEXT_KEYS:
+        if key not in encoded:
+            raise AssertionError(f"Stage3 样本缺少 '{key}'（next-state 未配对，会越界）")
+
+    # 形状一致：next state 与当前 state 的序列结构必须一致，否则 collate 会错位
+    shape_pairs = [
+        ("tokens", "next_tokens"),
+        ("candidate_mask", "next_candidate_mask"),
+        ("pad_mask", "next_pad_mask"),
+        ("belief_tokens", "next_belief_tokens"),
+        ("belief_pad_mask", "next_belief_pad_mask"),
+    ]
+    for cur_key, next_key in shape_pairs:
+        cur = encoded.get(cur_key)
+        nxt = encoded.get(next_key)
+        if torch.is_tensor(cur) and torch.is_tensor(nxt) and tuple(cur.shape) != tuple(nxt.shape):
+            raise AssertionError(
+                f"next-state 形状越界: {cur_key}.shape={tuple(cur.shape)} "
+                f"!= {next_key}.shape={tuple(nxt.shape)}"
+            )
+
+    done = encoded["done"]
+    if not torch.is_tensor(done) or done.dtype != torch.bool or done.numel() != 1:
+        raise AssertionError(f"done 必须是单元素 bool tensor，实际 {done}")
+    reward = encoded["reward"]
+    recomputed = encoded["reward_game"] + encoded["reward_hand"]
+    if not torch.allclose(reward.float(), recomputed.float()):
+        raise AssertionError(
+            "reward != reward_game + reward_hand（双分支口径不一致）"
+        )
+    if not torch.isfinite(reward.float()).all():
+        raise AssertionError("reward 含 NaN/Inf")
+
+    if bool(done.item()):
+        # done 样本 next state 不参与 Bellman：dummy next 必须没有任何合法候选，
+        # 且整段都是 PAD（防止把真实 next state 误配给终局样本）。
+        if bool(encoded["next_candidate_mask"].any()):
+            raise AssertionError("done 样本的 next_candidate_mask 必须全 False")
+        if not bool(encoded["next_pad_mask"].all()):
+            raise AssertionError("done 样本的 next_pad_mask 必须全 True")
+
+
+# ─────────────────────────────────────────────
 # IterableDataset（流式，内存友好）
 # ─────────────────────────────────────────────
 
@@ -132,7 +212,9 @@ class MjaiDataset(IterableDataset):
             # 不能再把同一局的 delta 广播给局内所有 action。
             # 因此这里只在 GRP 状态真正变化（进入下一局/终局）时，把该局
             # 的 grp_reward 记到最后一个 action 上；局内其余 action reward=0。
-            prev_by_key: dict[tuple[str, int], tuple[dict, tuple]] = {}
+            #
+            # 每个 key 保存 (encoded, grp_state_key, annotation_is_done)。
+            prev_by_key: dict[tuple[str, int], tuple[dict, tuple, bool]] = {}
 
             for line in f:
                 line = line.strip()
@@ -163,53 +245,49 @@ class MjaiDataset(IterableDataset):
                     int(ann.round_num),
                     int(ann.honba),
                 )
-                prev_entry = prev_by_key.get(key)
+                annotation_done = bool(ann.is_done)
+                prev_entry = prev_by_key.pop(key, None)
                 if prev_entry is not None:
-                    prev_encoded, prev_grp_state_key = prev_entry
-                    prev_encoded["next_tokens"] = encoded["tokens"]
-                    prev_encoded["next_candidate_mask"] = encoded["candidate_mask"]
-                    prev_encoded["next_pad_mask"] = encoded.get("pad_mask")
-                    prev_encoded["next_belief_tokens"] = encoded.get("belief_tokens")
-                    prev_encoded["next_belief_pad_mask"] = encoded.get("belief_pad_mask")
-                    prev_encoded["done"] = torch.tensor(False, dtype=torch.bool)
-                    prev_encoded["next_reward_game"] = encoded.get("reward_game")
-                    prev_encoded["next_reward_hand"] = encoded.get("reward_hand")
+                    prev_encoded, prev_grp_state_key, prev_annotation_done = prev_entry
+                    if prev_annotation_done:
+                        # 上一条已经被标注为终局：它没有同轨迹的后继，直接落盘为 done，
+                        # 当前条另起一条新轨迹（避免把终局之后的样本错配成 next state）。
+                        yield _finalize_done(prev_encoded)
+                    else:
+                        # ── 配对 (s, s') ────────────────────────────────
+                        prev_encoded["next_tokens"] = encoded["tokens"]
+                        prev_encoded["next_candidate_mask"] = encoded["candidate_mask"]
+                        prev_encoded["next_pad_mask"] = encoded.get("pad_mask")
+                        prev_encoded["next_belief_tokens"] = encoded.get("belief_tokens")
+                        prev_encoded["next_belief_pad_mask"] = encoded.get("belief_pad_mask")
+                        prev_encoded["done"] = torch.tensor(False, dtype=torch.bool)
+                        prev_encoded["next_reward_game"] = encoded.get("reward_game")
+                        prev_encoded["next_reward_hand"] = encoded.get("reward_hand")
 
-                    # GRP 2.0：game reward 只在跨局/终局时结算；
-                    # hand reward 保留为逐局局内 shaping（当前由 round_delta_score 代理）。
-                    #
-                    # 注意：total reward 必须始终与分支 reward 保持一致：
-                    #   reward == reward_game + reward_hand
-                    # 否则会出现 total Q 学“局内 reward=0”，而 hand 分支同时学
-                    # “局内 reward!=0” 的目标冲突，导致 Stage3 早期策略快速漂移。
-                    if grp_state_key == prev_grp_state_key:
-                        prev_encoded["reward_game"] = torch.zeros_like(prev_encoded["reward_game"])
-                    prev_encoded["reward"] = prev_encoded["reward_game"] + prev_encoded["reward_hand"]
-                    assert torch.allclose(
-                        prev_encoded["reward"],
-                        prev_encoded["reward_game"] + prev_encoded["reward_hand"],
-                    )
-                    yield prev_encoded
+                        # GRP 2.0：game reward 只在跨局/终局时结算；
+                        # hand reward 保留为逐局局内 shaping（当前由 round_delta_score 代理）。
+                        #
+                        # 注意：total reward 必须始终与分支 reward 保持一致：
+                        #   reward == reward_game + reward_hand
+                        # 否则会出现 total Q 学“局内 reward=0”，而 hand 分支同时学
+                        # “局内 reward!=0” 的目标冲突，导致 Stage3 早期策略快速漂移。
+                        if grp_state_key == prev_grp_state_key:
+                            prev_encoded["reward_game"] = torch.zeros_like(prev_encoded["reward_game"])
+                        prev_encoded["reward"] = (
+                            prev_encoded["reward_game"] + prev_encoded["reward_hand"]
+                        )
+                        _assert_transition(prev_encoded)
+                        yield prev_encoded
 
-                prev_by_key[key] = (encoded, grp_state_key)
+                prev_by_key[key] = (encoded, grp_state_key, annotation_done)
 
-            # 处理轨迹末尾：仅对显式 done 的终止样本补一个 dummy next state。
+            # ── 轨迹末尾：每个 (game, player) 的最后一条样本都必须 done=True ──
+            # 旧实现只对 annotation.is_done 为 True 的样本落盘：一局只有最后一条
+            # 被标记，导致 3/4 玩家的终局 transition 丢失，且其它玩家轨迹的末条
+            # 样本被整条丢弃。这里对每个 key 的末条样本统一补 dummy next + done。
             if self.stage == 3:
-                for prev_encoded, _prev_grp_state_key in prev_by_key.values():
-                    is_done = prev_encoded.get("is_done")
-                    is_done = bool(is_done.item()) if isinstance(is_done, torch.Tensor) else bool(is_done)
-                    if not is_done:
-                        continue
-                    prev_encoded["next_tokens"] = torch.zeros_like(prev_encoded["tokens"])
-                    prev_encoded["next_candidate_mask"] = torch.zeros_like(prev_encoded["candidate_mask"])
-                    prev_encoded["next_pad_mask"] = torch.ones_like(prev_encoded["pad_mask"])
-                    prev_encoded["next_belief_tokens"] = torch.zeros_like(prev_encoded["belief_tokens"])
-                    prev_encoded["next_belief_pad_mask"] = torch.ones_like(prev_encoded["belief_pad_mask"])
-                    prev_encoded["next_reward_game"] = torch.zeros_like(prev_encoded["reward_game"])
-                    prev_encoded["next_reward_hand"] = torch.zeros_like(prev_encoded["reward_hand"])
-                    prev_encoded["done"] = torch.tensor(True, dtype=torch.bool)
-                    prev_encoded["reward"] = prev_encoded["reward_game"] + prev_encoded["reward_hand"]
-                    yield prev_encoded
+                for prev_encoded, _prev_grp_state_key, _prev_annotation_done in prev_by_key.values():
+                    yield _finalize_done(prev_encoded)
 
     def __iter__(self) -> Iterator[dict]:
         files = list(self.file_paths)

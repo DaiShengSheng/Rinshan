@@ -1,8 +1,9 @@
 use super::PlayerState;
 use crate::chi_type::ChiType;
+use crate::hand::tiles_to_string;
 use crate::mjai::Event;
 use crate::tile::Tile;
-use crate::tuz;
+use crate::{must_tile, tu8, tuz};
 
 use anyhow::{Result, bail, ensure};
 use pyo3::prelude::*;
@@ -147,7 +148,7 @@ impl PlayerState {
                     matches!(self.last_kawa_tile, Some(tile) if tile == pai),
                     "chi target is not the last kawa tile",
                 );
-                self.ensure_tiles_in_hand(&consumed)?;
+                self.ensure_tiles_in_hand_exact(&consumed)?;
 
                 match ChiType::new(consumed, pai) {
                     ChiType::Low => ensure!(cans.can_chi_low, "cannot chi low"),
@@ -172,7 +173,7 @@ impl PlayerState {
                     "rule violation: fuuro overflow (already {} fuuro sets)",
                     self.fuuro_overview[0].len()
                 );
-                self.ensure_tiles_in_hand(&consumed)?;
+                self.ensure_tiles_in_hand_exact(&consumed)?;
             }
 
             Event::Daiminkan {
@@ -192,7 +193,7 @@ impl PlayerState {
                     "rule violation: fuuro overflow (already {} fuuro sets)",
                     self.fuuro_overview[0].len()
                 );
-                self.ensure_tiles_in_hand(&consumed)?;
+                self.ensure_tiles_in_hand_exact(&consumed)?;
             }
             Event::Kakan { pai, .. } => {
                 ensure!(cans.can_kakan, "cannot kakan");
@@ -200,13 +201,13 @@ impl PlayerState {
                     self.kakan_candidates.contains(&pai.deaka()),
                     "cannot kakan {pai}",
                 );
-                self.ensure_tiles_in_hand(&[pai])?;
+                self.ensure_tiles_in_hand_exact(&[pai])?;
             }
             Event::Ankan { consumed, .. } => {
                 ensure!(cans.can_ankan, "cannot ankan");
                 let tile = consumed[0].deaka();
                 ensure!(self.ankan_candidates.contains(&tile), "cannot ankan {tile}");
-                self.ensure_tiles_in_hand(&consumed)?;
+                self.ensure_tiles_in_hand_exact(&consumed)?;
             }
 
             Event::Hora { target, .. } => {
@@ -239,5 +240,85 @@ impl PlayerState {
             }
         }
         Ok(())
+    }
+
+    /// Exact physical-tile check for tiles that must all be consumed from the
+    /// player's own hand (chi/pon/daiminkan consumed, ankan consumed, kakan pai).
+    ///
+    /// In addition to the deaka count check done by [`Self::ensure_tiles_in_hand`],
+    /// this checks that the requested number of plain and aka copies of each tile
+    /// is actually present in the hand. For example, an ankan request of four
+    /// plain `5m` fails when the hand holds three plain `5m` plus `5mr`, because
+    /// the red five has to appear in the consumed list.
+    ///
+    /// This is stricter than [`Self::ensure_tiles_in_hand`] and is deliberately
+    /// not used for `dahai`, where aka identity is handled by the agent layer.
+    fn ensure_tiles_in_hand_exact(&self, tiles: &[Tile]) -> Result<()> {
+        let mut need = [0_u8; 34];
+        let mut need_akas = [0_u8; 3];
+        for &tile in tiles {
+            need[tile.deaka().as_usize()] += 1;
+            match tile.as_u8() {
+                tu8!(5mr) => need_akas[0] += 1,
+                tu8!(5pr) => need_akas[1] += 1,
+                tu8!(5sr) => need_akas[2] += 1,
+                _ => (),
+            }
+        }
+
+        let hand = || tiles_to_string(&self.tehai, self.akas_in_hand);
+
+        for (tile_id, &needed) in need.iter().enumerate() {
+            if needed == 0 {
+                continue;
+            }
+            let tile = must_tile!(tile_id);
+            ensure!(
+                self.tehai[tile_id] >= needed,
+                "{tile} count mismatch: need {needed}, have {} (hand: {})",
+                self.tehai[tile_id],
+                hand(),
+            );
+        }
+
+        for (aka_idx, &tile_id) in [tuz!(5m), tuz!(5p), tuz!(5s)].iter().enumerate() {
+            if need[tile_id] == 0 {
+                continue;
+            }
+            let tile = must_tile!(tile_id);
+            let requested_akas = need_akas[aka_idx];
+            ensure!(
+                requested_akas <= 1,
+                "duplicated aka {tile} in action (hand: {})",
+                hand(),
+            );
+            let available_aka = u8::from(self.akas_in_hand[aka_idx]);
+            ensure!(
+                requested_akas <= available_aka,
+                "aka {tile} is not in hand (hand: {})",
+                hand(),
+            );
+            let available_plain = self.tehai[tile_id].saturating_sub(available_aka);
+            ensure!(
+                need[tile_id] - requested_akas <= available_plain,
+                "not enough plain {tile} in hand: need {}, have {available_plain} (hand: {})",
+                need[tile_id] - requested_akas,
+                hand(),
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Returns the physical tiles of the player's own pon set of `tile`, if any.
+    ///
+    /// Only 3-tile own fuuro sets whose tiles are all `tile` are considered, so
+    /// chi sets are never matched. Used to restore the aka identity of a kakan's
+    /// already-melded tiles (they are no longer part of the hand).
+    pub(crate) fn own_pon_set_of(&self, tile: Tile) -> Option<[Tile; 3]> {
+        self.fuuro_overview[0]
+            .iter()
+            .find(|set| set.len() == 3 && set.iter().all(|t| t.deaka() == tile.deaka()))
+            .and_then(|set| <[Tile; 3]>::try_from(set.as_slice()).ok())
     }
 }

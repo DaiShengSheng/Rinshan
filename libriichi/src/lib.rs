@@ -124,21 +124,77 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Calculate the shanten number for a hand.
 ///
 /// Args:
-///     tiles: length-34 tile counts (u8), indexed by tile ID.
-///     meld_count: number of open melds (0-4).
+///     tiles: length-34 tile counts (u8), indexed by tile ID (closed hand only).
+///     len_div3: number of 3-tile groups in the closed hand, i.e. `4 - meld_count`
+///         (closed hand: 4; one meld: 3; ...). This is **not** the meld count.
 ///
 /// Returns:
 ///     Shanten number as i8. -1 means complete (agari), 0 means tenpai.
 #[pyfunction]
 #[pyo3(name = "calc_shanten")]
-fn py_calc_shanten(tiles: &[u8], meld_count: u8) -> PyResult<i8> {
+fn py_calc_shanten(tiles: &[u8], len_div3: u8) -> PyResult<i8> {
     let arr: [u8; 34] = tiles.try_into().map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!(
             "tiles must be exactly length 34, got {}",
             tiles.len()
         ))
     })?;
-    Ok(algo::shanten::calc_all(&arr, meld_count))
+    Ok(algo::shanten::calc_all(&arr, len_div3))
+}
+
+/// Enumerate all winning tiles (waits) for a closed hand.
+///
+/// Args:
+///     tiles: length-34 tile counts (u8), closed hand only.
+///     len_div3: number of 3-tile groups in the closed hand (= 4 - meld_count).
+///
+/// Returns:
+///     List of winning tile IDs (0-33). Empty if the hand is not tenpai.
+#[pyfunction]
+#[pyo3(name = "calc_waits")]
+fn py_calc_waits(tiles: &[u8], len_div3: u8) -> PyResult<Vec<u8>> {
+    let arr: [u8; 34] = tiles.try_into().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "tiles must be exactly length 34, got {}",
+            tiles.len()
+        ))
+    })?;
+    let mut counts = arr;
+    let mut waits = Vec::with_capacity(8);
+    for tile_id in 0..34usize {
+        counts[tile_id] += 1;
+        if algo::shanten::calc_all(&counts, len_div3) == -1 {
+            waits.push(tile_id as u8);
+        }
+        counts[tile_id] -= 1;
+    }
+    Ok(waits)
+}
+
+/// Encode Rinshan token tensors for every decision point of one seat in an
+/// mjai event list. Debug / conformance-test entry point only.
+#[pyfunction]
+#[pyo3(name = "rinshan_encode_debug")]
+fn py_rinshan_encode_debug(events_json: &str, seat: u8) -> PyResult<String> {
+    let events: Vec<crate::mjai::Event> = serde_json::from_str(events_json)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("bad events json: {e}")))?;
+    let decisions = crate::state::rinshan_tokens::encode_events(&events, seat)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
+    let arr: Vec<serde_json::Value> = decisions
+        .into_iter()
+        .map(|(event_idx, d)| {
+            serde_json::json!({
+                "event_idx": event_idx,
+                "tokens": d.tokens,
+                "candidate_mask": d.candidate_mask,
+                "pad_mask": d.pad_mask,
+                "belief_tokens": d.belief_tokens,
+                "belief_pad_mask": d.belief_pad_mask,
+                "candidates": d.candidates,
+            })
+        })
+        .collect();
+    Ok(serde_json::Value::Array(arr).to_string())
 }
 
 /// This module provides implementations of the riichi mahjong including the
@@ -169,6 +225,8 @@ fn libriichi(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
 
     m.add_function(wrap_pyfunction!(py_calc_shanten, m)?)?;
+    m.add_function(wrap_pyfunction!(py_calc_waits, m)?)?;
+    m.add_function(wrap_pyfunction!(py_rinshan_encode_debug, m)?)?;
 
     consts::register_module(py, name, m)?;
     state::register_module(py, name, m)?;

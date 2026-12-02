@@ -104,6 +104,50 @@ class QVHead(nn.Module):
 
 
 # ─────────────────────────────────────────────
+# 独立候选策略头（Policy Head）
+# ─────────────────────────────────────────────
+#
+# 为什么需要独立 policy head：
+#   Stage3 离线 IQL 的 Bellman target = reward + γV(s') 与具体动作无关，
+#   dueling Q 又会减去候选均值 → Q 被压平，无法表达动作偏好。
+#   把 BC / 蒸馏 / AWR 全部作用在独立的 policy logits 上，Q 只做价值跟踪。
+#
+# 结构：候选 token 的 hidden state（序列尾部 MAX_CANDIDATES_LEN 段）
+#   → MLP(dim → hidden → 1) → (B, MAX_CANDIDATES_LEN)；
+#   非法候选 mask 为 -inf，与 Q 的 masked logits 约定一致，可直接复用
+#   cross_entropy / log_softmax / sample_action。
+
+class CandidatePolicyHead(nn.Module):
+    """候选动作策略打分头。输出未归一化的 logits（非法候选为 -inf）。"""
+
+    def __init__(self, dim: int, dropout: float = 0.1, hidden: Optional[int] = None):
+        super().__init__()
+        hidden = int(hidden) if hidden is not None else max(dim // 2, 64)
+        self.net = nn.Sequential(
+            nn.Linear(dim, hidden),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, 1),
+        )
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        # 最后一层零初始化：训练初期各合法候选 logits 相同（均匀策略），
+        # 由 BC/蒸馏梯度自行打散；避免随机初始化带来的无意义动作偏好。
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(
+        self,
+        encode: torch.Tensor,          # (B, S, dim) PolicyTransformer 输出
+        candidate_mask: torch.Tensor,  # (B, MAX_CANDIDATES) bool，True = 合法动作
+    ) -> torch.Tensor:
+        cand_encode = encode[:, -MAX_CANDIDATES_LEN:, :]      # (B, C, dim)
+        logits = self.net(cand_encode).squeeze(-1)            # (B, C)
+        return logits.masked_fill(~candidate_mask.bool(), float("-inf"))
+
+
+# ─────────────────────────────────────────────
 # 推理时动作采样（混合策略）
 # ─────────────────────────────────────────────
 
@@ -114,10 +158,11 @@ def sample_action(
     greedy: bool = False,
 ) -> torch.Tensor:
     """
-    从 Q 值分布采样动作
+    从候选打分分布采样动作（Q 值或 policy logits 均可，二者约定相同：
+    非法候选为 -inf，行内至少一个合法候选）。
 
     Args:
-        q: (B, num_candidates) Q 值，非法动作为 -inf
+        q: (B, num_candidates) 候选打分（Q 值或 policy logits），非法为 -inf
         temperature: 温度系数，越高越随机
         top_p: nucleus sampling 的累积概率阈值
         greedy: 为 True 时直接取 argmax（评估时用）

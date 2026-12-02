@@ -1,32 +1,50 @@
-libriichi/target/
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+build/
 dist/
 
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-.venv/
+# Rust build artifacts / compiled extensions
+libriichi/target/
+libriichi/dist/
+*.pyd
+*.so
+*.dll
+*.rlib
 
-checkpoints/
-data/
-!libriichi/src/algo/data/
-!rinshan/data/
-!rinshan/data/*.py
+# Data, checkpoints, local outputs (never commit)
+checkpoints/*
+!checkpoints/.gitkeep
+data/*
+!data/annotated/
+!data/annotated/.gitkeep
+!data/raw/
+!data/raw/mjai_json/
+!data/raw/mjai_json/.gitkeep
+work/
+logs/
 *.log
-
-scripts/fetch_tenhou.py
-scripts/parse_tenhou.py
-
-# cffi compile cache — platform-specific, not tracked
-rinshan/algo/shanten_c.py
-
-# compiled Rust extension — platform-specific wheel artifact
-libriichi/python/libriichi/*.pyd
-libriichi/python/libriichi/*.so
-
-# temporary game logs / profiler dumps
+*.pt
+*.pth
+*.whl
+*.jsonl
+*.json.gz
 tmp_game*.jsonl
 versus_log*.txt
 last_panic.txt
 panic_log.txt
 prof.out
+
+# internal data-collection / one-off tooling
+scripts/fetch_tenhou.py
+scripts/parse_tenhou.py
+rinshan/algo/shanten_c.py
+
+# test / type-check caches
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/

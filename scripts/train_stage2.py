@@ -5,8 +5,17 @@ train_stage2.py — Stage 2: Oracle 蒸馏
 天凤牌谱包含完整的全流程信息（含对手手牌），因此可直接使用真 Oracle 蒸馏。
 
 Oracle 模型以全信息序列（己方手牌 + 三家对手手牌）作为输入，
-输出软标签 Q 分布指导学生模型，使学生在只能观测公开信息的条件下
+输出软标签分布指导学生模型，使学生在只能观测公开信息的条件下
 尽量逼近全知视角下的决策分布。
+
+Policy Head 重构后的约定：
+  - 学生 config 显式 `use_policy_head: true`：蒸馏 KL 与 BC 都作用在独立
+    policy logits 上；Oracle 仍然是纯 Q 模型（train_oracle.py 未启用 policy head），
+    因此 KL 是「学生策略分布 → Oracle Q 分布」的行为蒸馏。
+  - Stage1 权重必须存在且能严格加载（Trainer.load_weights required=True），
+    不再允许 strict=False 静默随机初始化。
+  - is_done 语义已由 dataset.py 修正：每个 (game, player) 的最后一条样本都 done，
+    Stage2 数据（stage=2）不受影响。
 
 Usage:
     python scripts/train_stage2.py configs/stage2_base.yaml --stage1_ckpt checkpoints/stage1_base/best.pt
@@ -20,28 +29,76 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-sys.path.insert(0, str(Path(__file__).parents[1]))
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_PROJECT_ROOT))
 
-from rinshan.utils.config    import load_config
-from rinshan.model           import RinshanModel
+from rinshan.utils.config import load_config
+from rinshan.model.full_model import RinshanModel
 from rinshan.model.transformer import TransformerConfig
-from rinshan.data            import MjaiDataset, collate_fn
-from rinshan.training        import Trainer, TrainerConfig
+from rinshan.data import MjaiDataset, collate_fn
+from rinshan.training import Trainer, TrainerConfig
+from rinshan.training.trainer import (
+    checkpoint_config,
+    extract_state_dict,
+    load_model_state_dict,
+    resolve_path,
+    validate_config_keys,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("train_stage2")
 
+# 本脚本实际消费的配置项（未知 key warning / RINSHAN_STRICT_CONFIG=1 报错）
+_KNOWN_CONFIG_KEYS = {
+    "stage", "model_preset", "use_policy_head",
+    "stage1_ckpt", "oracle_ckpt", "resume_ckpt",
+    "data_dir", "val_ratio", "shuffle_buffer",
+    "belief_weight", "belief_pos_weight", "wait_weight",
+    "lr", "weight_decay", "warmup_steps", "total_steps", "cosine_t_max",
+    "batch_size", "grad_accum_steps", "max_grad_norm",
+    "compile", "dtype", "amp",
+    "save_dir", "save_every", "log_every", "val_every", "patience",
+    "device", "num_workers", "pin_memory",
+}
 
-def _strip_prefix(sd: dict) -> dict:
-    """剥掉 torch.compile 保存的 _orig_mod. 前缀"""
-    if any(k.startswith("_orig_mod.") for k in sd):
-        sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-    return sd
+
+def _resolve(value, name: str):
+    path = resolve_path(value, _PROJECT_ROOT)
+    if path is None:
+        raise ValueError(f"配置项 {name} 为空，无法解析路径")
+    return path
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Oracle 诊断 + 自动 fine-tune
+# 模型加载（严格校验）
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _load_oracle_model(ckpt_path: Path, preset: str, device) -> RinshanModel:
+    """加载 Oracle 模型：结构不匹配 / 词表不兼容时直接 raise（不允许静默随机初始化）。"""
+    from rinshan.constants import MAX_ORACLE_SEQ_LEN
+
+    oracle_transformer_cfg = TransformerConfig.from_preset(preset)
+    oracle_transformer_cfg.max_seq_len = MAX_ORACLE_SEQ_LEN
+    oracle_model = RinshanModel(
+        transformer_cfg=oracle_transformer_cfg,
+        use_belief=False,
+        use_aux=False,
+        use_policy_head=False,   # Oracle 始终是纯 Q 模型
+    ).to(device)
+
+    raw = torch.load(ckpt_path, map_location=device, weights_only=True)
+    metadata = checkpoint_config(raw)
+    if metadata.get("use_policy_head"):
+        raise RuntimeError(
+            f"oracle_ckpt={ckpt_path} 的 config.use_policy_head=True，但 Stage2 Oracle "
+            "按纯 Q 模型加载。请用 train_oracle.py 重新训练不带 policy head 的 Oracle。"
+        )
+    load_model_state_dict(
+        oracle_model, extract_state_dict(raw),
+        source=f"oracle_ckpt({ckpt_path})", required=True, metadata=metadata,
+    )
+    return oracle_model
+
 
 def _measure_oracle_kl(
     trainer,
@@ -49,7 +106,10 @@ def _measure_oracle_kl(
     batch_size: int,
     n_batches: int = 50,
 ) -> tuple[float, float]:
-    """测量当前 Oracle-Student KL 散度和 Q 值绝对差，用于判断蒸馏信号强度。"""
+    """测量当前 Oracle-Student KL 散度和 Q 值绝对差，用于判断蒸馏信号强度。
+
+    学生侧优先用 policy logits（policy head 训练时），否则退回 Q。
+    """
     import torch.nn.functional as F
     trainer.model.eval()
     trainer.oracle_model.eval()
@@ -71,7 +131,8 @@ def _measure_oracle_kl(
                 candidate_mask = trainer._to_device(db["candidate_mask"]),
                 pad_mask       = trainer._to_device(db.get("oracle_pad_mask")),
             )
-            sq = s_out.q.float().masked_fill(s_out.q == float('-inf'), -1e9)
+            s_logits = s_out.policy_logits if s_out.policy_logits is not None else s_out.q
+            sq = s_logits.float().masked_fill(s_logits == float('-inf'), -1e9)
             oq = o_out.q.float().masked_fill(o_out.q == float('-inf'), -1e9)
             kl_sum    += F.kl_div(F.log_softmax(sq / 2.0, dim=-1),
                                    F.softmax(oq / 2.0, dim=-1),
@@ -95,16 +156,28 @@ def main():
         sys.exit(1)
 
     cfg = load_config(sys.argv[1], sys.argv[2:])
+    validate_config_keys(cfg, _KNOWN_CONFIG_KEYS, source=sys.argv[1])
     logger.info(f"Config: {cfg}")
+    if int(cfg.get("stage", 2)) != 2:
+        raise ValueError(f"stage2 配置的 stage 必须是 2，实际 {cfg.get('stage')!r}")
 
     stage1_ckpt = cfg.get("stage1_ckpt", "")
     if not stage1_ckpt:
-        logger.error("Must specify stage1_ckpt in config or via --stage1_ckpt")
-        sys.exit(1)
+        raise ValueError(
+            "必须指定 stage1_ckpt（config 或 --stage1_ckpt）；"
+            "Stage2 不允许从随机初始化开始"
+        )
+    stage1_path = _resolve(stage1_ckpt, "stage1_ckpt")
 
     # ── 数据 ─────────────────────────────────
-    data_dir = Path(cfg["data_dir"])
+    data_dir = _resolve(cfg["data_dir"], "data_dir")
+    if not data_dir.is_dir():
+        raise FileNotFoundError(
+            f"data_dir 不存在: {data_dir}（配置值 {cfg['data_dir']!r}）"
+        )
     all_files = sorted(data_dir.rglob("*.jsonl"))
+    if not all_files:
+        raise FileNotFoundError(f"No .jsonl files found in {data_dir}")
 
     import random
     random.seed(42)
@@ -118,15 +191,18 @@ def main():
     val_ds   = MjaiDataset(val_files, shuffle_files=False,
                            shuffle_buffer=500, stage=2)
 
-    batch_size = cfg.get("batch_size", 64)
+    batch_size  = cfg.get("batch_size", 64)
+    num_workers = int(cfg.get("num_workers", 2))
+    pin_memory  = bool(cfg.get("pin_memory", True))
     train_loader = DataLoader(train_ds, batch_size=batch_size,
                               collate_fn=collate_fn,
-                              num_workers=cfg.get("num_workers", 2), pin_memory=True)
+                              num_workers=num_workers, pin_memory=pin_memory)
     val_loader   = DataLoader(val_ds, batch_size=batch_size*2,
                               collate_fn=collate_fn,
-                              num_workers=cfg.get("num_workers", 2), pin_memory=True)
+                              num_workers=num_workers, pin_memory=pin_memory)
 
     # ── Trainer（Stage 2）─────────────────────
+    save_dir = _resolve(cfg.get("save_dir", "checkpoints/stage2"), "save_dir")
     trainer_cfg = TrainerConfig(
         stage            = 2,
         device           = cfg.get("device", "cuda"),
@@ -134,6 +210,8 @@ def main():
         amp              = cfg.get("amp", False),
         compile          = cfg.get("compile", False),
         model_preset     = cfg.get("model_preset", "base"),
+        use_policy_head  = bool(cfg.get("use_policy_head", False)),
+        data_dir         = str(data_dir),
         lr               = float(cfg.get("lr", 1e-4)),
         weight_decay     = float(cfg.get("weight_decay", 0.01)),
         max_grad_norm    = float(cfg.get("max_grad_norm", 1.0)),
@@ -141,53 +219,43 @@ def main():
         warmup_steps     = int(cfg.get("warmup_steps", 500)),
         total_steps      = int(cfg.get("total_steps", 50_000)),
         cosine_t_max     = int(cfg.get("cosine_t_max", 0)),
-        save_dir         = cfg.get("save_dir", "checkpoints/stage2"),
+        save_dir         = str(save_dir),
         save_every       = int(cfg.get("save_every", 5000)),
         log_every        = int(cfg.get("log_every", 100)),
+        belief_weight     = float(cfg.get("belief_weight", 1.0)),
+        belief_pos_weight = float(cfg.get("belief_pos_weight", 2.4)),
+        wait_weight       = float(cfg.get("wait_weight", 0.1)),
     )
     trainer = Trainer(trainer_cfg)
     device  = trainer.device
 
-    # 从 Stage 1 加载权重（学生网络初始化）
-    logger.info(f"Loading Stage 1 weights from {stage1_ckpt}")
-    s1_ckpt = torch.load(stage1_ckpt, map_location=device, weights_only=True)
-    # 兼容两种键名：migrate 脚本用 "model"，旧格式可能是 "model_state_dict"
-    raw_sd = s1_ckpt.get("model", s1_ckpt.get("model_state_dict", s1_ckpt))
-    # torch.compile 保存的权重带 _orig_mod. 前缀，加载前剥掉
-    if any(k.startswith("_orig_mod.") for k in raw_sd):
-        raw_sd = {k.replace("_orig_mod.", "", 1): v for k, v in raw_sd.items()}
-    missing, unexpected = trainer.model.load_state_dict(raw_sd, strict=False)
-    logger.info(f"Student loaded — missing: {len(missing)}  unexpected: {len(unexpected)}")
-    if missing:
-        logger.warning(f"  missing keys: {missing[:8]}")
+    # 从 Stage 1 加载权重（学生网络初始化）—— required，不让 silent random init
+    logger.info(f"Loading Stage 1 weights from {stage1_path}")
+    trainer.load_weights(stage1_path, required=True,
+                         source=f"stage2 stage1_ckpt({stage1_path})")
 
     # Oracle：必须从 train_oracle.py 训练好的 checkpoint 加载
     # 不允许用 Stage1 权重直接初始化（那样 Oracle 不会利用对手手牌）
-    oracle_ckpt_path = cfg.get("oracle_ckpt", "")
-    if not oracle_ckpt_path or not Path(oracle_ckpt_path).exists():
+    oracle_ckpt_raw = cfg.get("oracle_ckpt", "")
+    if not oracle_ckpt_raw:
         raise FileNotFoundError(
-            f"oracle_ckpt not found: '{oracle_ckpt_path}'\n"
+            "oracle_ckpt 为空：Stage2 必须先运行 train_oracle.py 训练 Oracle，"
+            "  python scripts/train_oracle.py configs/oracle_base.yaml"
+        )
+    oracle_ckpt_path = _resolve(oracle_ckpt_raw, "oracle_ckpt")
+    if not oracle_ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"oracle_ckpt not found: {oracle_ckpt_path}（配置值 {cfg.get('oracle_ckpt')!r}）\n"
             "请先运行 train_oracle.py 训练 Oracle，再运行 Stage2。\n"
             "  python scripts/train_oracle.py configs/oracle_base.yaml"
         )
     logger.info(f"Oracle = {oracle_ckpt_path}")
-    from rinshan.constants import MAX_ORACLE_SEQ_LEN
-    oracle_transformer_cfg = TransformerConfig.from_preset(cfg.get("model_preset", "base"))
-    oracle_transformer_cfg.max_seq_len = MAX_ORACLE_SEQ_LEN
-    oracle_model = RinshanModel(
-        transformer_cfg=oracle_transformer_cfg,
-        use_belief=False,
-        use_aux=False,
+    oracle_model = _load_oracle_model(
+        oracle_ckpt_path, cfg.get("model_preset", "base"), device,
     )
-    oracle_raw = torch.load(oracle_ckpt_path, map_location=device, weights_only=True)
-    oracle_sd  = _strip_prefix(oracle_raw.get("model", oracle_raw))
-    oracle_missing, oracle_unexpected = oracle_model.load_state_dict(oracle_sd, strict=False)
-    logger.info(f"Oracle loaded — missing={len(oracle_missing)}  unexpected={len(oracle_unexpected)}")
-    if oracle_missing:
-        logger.warning(f"  Oracle missing keys: {oracle_missing[:4]}")
     trainer.set_oracle_model(oracle_model)
 
-    ckpt_dir  = Path(trainer_cfg.save_dir)
+    ckpt_dir  = save_dir
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     total_steps = int(cfg.get("total_steps", 50_000))
     val_every   = int(cfg.get("val_every", 1000))
@@ -206,25 +274,17 @@ def main():
         )
         if existing:
             resume_ckpt = str(existing[-1])
-        else:
-            # 没有任何编号 checkpoint，才退而求其次用 best.pt 冷启动
-            best_pt = ckpt_dir / "best.pt"
-            if best_pt.exists():
-                resume_ckpt = str(best_pt)
-    if resume_ckpt and Path(resume_ckpt).exists():
-        logger.info(f"Resuming from {resume_ckpt}")
-        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
-        # 剥 _orig_mod. 前缀（如有）
-        sd = ckpt["model"]
-        if any(k.startswith("_orig_mod.") for k in sd):
-            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-        trainer.model.load_state_dict(sd, strict=False)
-        trainer.optimizer.load_state_dict(ckpt["optimizer"])
-        trainer.scheduler.load_state_dict(ckpt["scheduler"])
-        trainer.step = ckpt["step"]
-        best_val_loss    = ckpt.get("best_val_loss",    float("inf"))
-        patience_counter = ckpt.get("patience_counter", 0)
-        logger.info(f"Resumed at step {trainer.step}, best_val_loss={best_val_loss:.4f}, patience={patience_counter}/{patience}")
+    if resume_ckpt:
+        resume_path = _resolve(resume_ckpt, "resume_ckpt")
+        peek = torch.load(resume_path, map_location="cpu", weights_only=True)
+        best_val_loss    = float(peek.get("best_val_loss", float("inf")))
+        patience_counter = int(peek.get("patience_counter", 0))
+        del peek
+        trainer.load(resume_path)
+        logger.info(
+            f"Resumed from {resume_path} at step {trainer.step}, "
+            f"best_val_loss={best_val_loss:.4f}, patience={patience_counter}/{patience}"
+        )
 
     # ── Oracle KL 诊断（仅做信息展示，不自动 fine-tune）────────────────
     diag_kl, diag_gap = _measure_oracle_kl(trainer, val_ds, batch_size)
@@ -271,7 +331,7 @@ def main():
             return "↑"
         return "→"
 
-    step = 0
+    step = trainer.step
     for batch in train_loader:
         if step >= total_steps:
             break
@@ -320,7 +380,6 @@ def main():
             n_val = 0
             val_bel = val_wait = 0.0
             # belief 准确率（每步算一次，用于判断 BeliefNet 是否收敛）
-            import torch.nn.functional as F
             bel_tp = bel_total = 0
             with torch.no_grad():
                 for vb in val_loader:
@@ -364,17 +423,9 @@ def main():
             if is_best:
                 best_val_loss = val_score
                 patience_counter = 0
-                torch.save(
-                    {
-                        "step": trainer.step,
-                        "stage": 2,
-                        "model": trainer.model.state_dict(),
-                        "optimizer": trainer.optimizer.state_dict(),
-                        "scheduler": trainer.scheduler.state_dict(),
-                        "scaler": trainer.scaler.state_dict(),
-                        "best_val_loss": best_val_loss,
-                    },
+                trainer.save(
                     ckpt_dir / "best.pt",
+                    extra={"best_val_loss": best_val_loss, "patience_counter": patience_counter},
                 )
                 logger.info(f"New best saved (score={best_val_loss:.4f})")
             else:
@@ -384,7 +435,7 @@ def main():
                     break
 
     logger.info("Stage 2 complete")
-    trainer.save(ckpt_dir / "final.pt")
+    trainer.save(ckpt_dir / "final.pt", extra={"best_val_loss": best_val_loss})
 
 
 if __name__ == "__main__":

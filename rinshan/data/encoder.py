@@ -200,10 +200,14 @@ class GameEncoder:
             #     belief_tokens_list.append(RIICHI_FURITEN_OFFSET + seat)
             # else:
             belief_tokens_list.append(PAD_TOKEN)
-        # 进行序列（公开，和主序列共享）
-        belief_tokens_list.extend(prog_tokens)
-        # 截断 + 填充（+12 for 立直上下文 4家×3 token）
+        # 进行序列（公开，和主序列共享）：只填剩余预算，保留**最近**事件。
+        # 旧实现 belief 序列 [:145] 保留的是最早的事件、丢掉最近的 1~27 个，
+        # 而最近的公开事件对推断对手手牌最有用；这里改为 tail-preserving，
+        # 与 Rust tokenizer (`state/rinshan_tokens.rs`) 完全一致。
         max_belief_len = MAX_PROGRESSION_LEN + 20 + 12
+        budget = max(0, max_belief_len - len(belief_tokens_list))
+        if budget > 0:
+            belief_tokens_list.extend(ann.progression[-budget:])
         belief_tokens_list = belief_tokens_list[:max_belief_len]
         belief_pad_mask_list = [tok == PAD_TOKEN for tok in belief_tokens_list]
         while len(belief_tokens_list) < max_belief_len:

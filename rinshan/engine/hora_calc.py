@@ -104,7 +104,9 @@ def _meld_to_mahjong(meld_type: str, tiles: list[Tile],
     """
     from mahjong.meld import Meld
 
-    tile136 = _tiles_to_136_list(tiles, used_counts)
+    # mahjong 包要求 chi/pon 的 tiles 按 136 索引升序（chi 必须是 low→high），
+    # 否则会把合法和牌判为 hand_not_winning。这里统一排序。
+    tile136 = sorted(_tiles_to_136_list(tiles, used_counts))
 
     if meld_type == "chi":
         return Meld(meld_type="chi", tiles=tile136[:3], opened=True)
@@ -185,8 +187,12 @@ class HoraCalculator:
         """
         计算完整得点并返回 HoraResult。
 
-        hand 应为 13 张（门前）或按副露减少后的剩余手牌，**不含** win_tile。
-        win_tile 单独传入。
+        hand 应为手牌中**未副露的部分**（不含 win_tile、不含副露牌），
+        副露牌由 melds 提供。内部会把 hand + win_tile + 副露牌拼成完整的
+        14 张（3n+2）再交给 `mahjong` 包计算。
+
+        注意（历史 bug）：旧实现只传 `hand + win_tile`，漏掉了副露牌，
+        导致所有带副露的和牌都被判为 `hand_not_winning`（`has_yaku=False`）。
         """
         from mahjong.hand_calculating.hand_config import HandConfig
 
@@ -195,18 +201,20 @@ class HoraCalculator:
 
         # 先处理副露（副露中的牌优先分配复本）
         meld_objs = []
+        meld_tiles_136: list[int] = []
         for mtype, tiles in melds:
             mobj = _meld_to_mahjong(mtype, tiles, used_counts)
             meld_objs.append(mobj)
+            meld_tiles_136.extend(mobj.tiles)
 
-        # 手牌 (13 张)
+        # 手牌（副露后剩余张数，不含和牌张）
         hand_136 = _tiles_to_136_list(hand, used_counts)
 
         # 和了牌
         win_136 = _tile_to_136(win_tile, used_counts)
 
-        # 手牌 + 和了牌 = 完整 14 张（门前）或 3n+2
-        full_tiles = hand_136 + [win_136]
+        # 手牌 + 和了牌 + 副露牌 = 完整 14 张（3n+2）
+        full_tiles = hand_136 + [win_136] + meld_tiles_136
 
         # ── Dora 计算 ──────────────────────────────────────
         # mahjong 包通过 dora_indicators 参数处理宝牌（包括宝牌指示牌列表）

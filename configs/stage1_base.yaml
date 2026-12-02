@@ -1,9 +1,21 @@
-﻿stage: 1
+# Stage 1: 行为克隆（base 规模）
+#
+# 旧模型权重已全部作废（词表/架构校验已收紧），本配置从零训练：
+#   - use_policy_head: true → BC cross-entropy 作用在独立候选策略头（policy_logits）上，
+#     Q 不再被当 logits 使用（Q 交给 Stage3 IQL 做价值跟踪）
+#   - 不再配置 init_ckpt 热启动；如确需热启动，路径必须存在且词表/架构匹配，
+#     否则脚本直接 raise（不会静默随机初始化）
+#
+# 路径规则（train_stage1.py 统一处理）：
+#   - 相对路径以项目根目录 Rinshan/ 为基准，与启动目录无关
+#   - 支持环境变量：data_dir: ${RINSHAN_DATA_DIR}/annotated
+#     未设置的环境变量会直接报错，而不是静默使用不存在的路径
+stage: 1
 model_preset: base
+use_policy_head: true
 
 # 数据
-data_dir: data/annotated
-init_ckpt: checkpoints/stage1_base/stage1_migrated.pt  # 热启动权重（无断点时生效）
+data_dir: ${RINSHAN_DATA_DIR}/annotated
 val_ratio: 0.02
 shuffle_buffer: 20000
 
@@ -16,12 +28,13 @@ batch_size: 1024          # eff_batch=6144，显存 ~32GB
 grad_accum_steps: 6       # eff_batch=6144
 max_grad_norm: 1.0
 
-# Belief Net 权重
+# Belief Net / Wait 权重
 # belief_weight=1.0: BC loss ~0.4，belief BCE ~0.55
 #   weight=0.3 时 belief 梯度仅占总梯度 ~30%，容易欠拟合
 # belief_pos_weight=2.4: 有牌(29%) vs 无牌(71%)，正负比 ≈ 0.71/0.29 ≈ 2.4
 belief_weight: 1.0
 belief_pos_weight: 2.4
+wait_weight: 0.5
 
 # 精度
 dtype: bfloat16
@@ -29,7 +42,7 @@ amp: true
 compile: true
 
 # 保存 & 日志
-save_dir: checkpoints/stage1_base
+save_dir: ${RINSHAN_CKPT_DIR}/stage1_base
 save_every: 5000
 log_every: 100
 val_every: 20000

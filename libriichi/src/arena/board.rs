@@ -623,7 +623,9 @@ impl BoardState {
                 // Pre-check fuuro capacity across all 4 PlayerStates to give a
                 // clean error before broadcast() touches any of them.
                 for ps in &self.player_states {
-                    let actor_rel = ((actor as usize).wrapping_sub(ps.player_id() as usize) + 4) % 4;
+                    // 注意：不能用 wrapping_sub，debug 构建下 actor < player_id 会触发
+                    // 整数溢出检查 panic（release 不检查所以线上没暴露）。
+                    let actor_rel = (actor as usize + 4 - ps.player_id() as usize) % 4;
                     if ps.fuuro_overview_len(actor_rel) >= 4 {
                         bail!(
                             "rule violation: fuuro overflow (already {} fuuro sets)",
@@ -665,7 +667,11 @@ impl BoardState {
                 self.broadcast(&ev.event)?;
                 self.add_log(ev.clone());
 
-                self.need_new_dora_at_discard = Some(());
+                // 新宝牌必须在岭上摸牌后的「决策时刻」可见：原实现延迟到下一次
+                // 打牌才 add_new_dora，导致模型在 rinshan 决策时看不到新宝牌，
+                // 而训练标注（在 dahai 事件处生成）却能看到 —— 训练/推理错位。
+                // 现在改为在广播岭上 tsumo 之前翻宝牌（chankan 窗口已结束）。
+                self.need_new_dora_at_tsumo = Some(());
 
                 self.tsumo_actor = actor;
                 self.deal_from_rinshan = Some(());

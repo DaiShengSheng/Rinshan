@@ -1,19 +1,13 @@
-﻿# Stage 3: 离线 IQL 强化学习（nano 配置，接 Stage1 nano）
+# Stage 3: 离线 IQL 强化学习（nano 配置，接 Stage2 nano）
+#
+# 结构：use_policy_head=true（AWR/BC 作用在 policy logits），
+# 目标网络每步 EMA，立直专项参数已全部删除。
+# best.pt 由「val BC top-1 行为门禁 + arena gate」双门禁决定。
 
 stage: 3
 model_preset: nano
-stage1_ckpt: checkpoints/stage1_nano/best.pt
+use_policy_head: true
 stage2_ckpt: checkpoints/stage2_nano/best.pt
-
-# RIICHI embedding 初始化（true=老版S1/S2噪声需要reinit，false=新版S1/S2已有信号）
-reinit_riichi_embed: false
-# Stage3: 普通打牌保持稳定，仅对可立直局面提升学习密度
-riichi_legal_sample_weight: 3.0
-riichi_bc_scale: 0.0
-stage3_anchor_weight: 0.2
-stage3_anchor_temperature: 1.0
-riichi_rank_weight: 0.1
-riichi_margin: 0.2
 
 data_dir: data/annotated_grp
 val_ratio: 0.02
@@ -27,6 +21,7 @@ batch_size: 64
 grad_accum_steps: 2
 max_grad_norm: 1.0
 
+gamma: 0.99
 cql_weight: 0.1
 bc_weight: 0.2
 reward_clip: 20.0
@@ -39,13 +34,22 @@ hand_expectile: 0.70
 game_reward_weight: 1.0
 hand_reward_weight: 1.0
 
-target_update_every: 100
+belief_weight:     0.5
+belief_pos_weight: 2.4
+wait_weight:       0.1
+
+target_update_every: 1
+target_ema_tau: 0.01
+
+val_batches: 50
+best_bc_tolerance: 0.03
+
 arena_gate_games: 200
-arena_parallel_games: 64
-arena_parallel_groups: 16
 arena_gate_every: 5
 arena_gate_rank_delta_threshold: 0.0
 arena_gate_baseline_ckpt: checkpoints/stage2_nano/best.pt
+arena_parallel_groups: 4
+arena_seed: 1234
 
 dtype: float32
 amp: false
@@ -57,3 +61,4 @@ val_every: 2000
 
 device: cuda
 num_workers: 4
+pin_memory: true

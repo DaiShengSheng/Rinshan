@@ -223,7 +223,6 @@ MODEL_CONFIGS = {
 GAMMA            = 0.99    # 折扣因子
 IQL_EXPECTILE    = 0.9     # Expectile τ，让 V(s) 追踪优秀动作
 CQL_WEIGHT       = 0.5     # 保守约束权重
-TARGET_EMA_TAU   = 0.005   # 目标网络 EMA 更新率
 DISTILL_TEMP     = 2.0     # Oracle 蒸馏温度
 
 # 推理温度（用于混合策略采样）

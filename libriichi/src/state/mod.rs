@@ -4,6 +4,7 @@ mod getter;
 mod item;
 mod obs_repr;
 mod player_state;
+pub mod rinshan_tokens;
 mod sp_tables;
 mod update;
 

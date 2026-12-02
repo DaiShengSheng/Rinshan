@@ -691,6 +691,16 @@ impl PlayerState {
             // the Dahai.
             self.is_w_riichi = self.can_w_riichi;
             self.last_cans.can_discard = true;
+            // A reach declaration is the action of this turn. The follow-up
+            // turn_action must only offer the (riichi-constrained) discard, so
+            // never advertise reach again: clearing `can_riichi` here keeps the
+            // pending dict authoritative and lets agents drop their own
+            // "already declared reach" workarounds.
+            self.last_cans.can_riichi = false;
+            self.last_cans.can_tsumo_agari = false;
+            self.last_cans.can_ankan = false;
+            self.last_cans.can_kakan = false;
+            self.last_cans.can_ryukyoku = false;
         }
     }
 
